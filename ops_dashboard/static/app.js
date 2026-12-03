@@ -564,7 +564,11 @@ function setCreateMode(mode) {
   if (createMode === 'autopilot') renderAutopilotStage();
 }
 
-async function startAutopilot() {
+function startAutopilot() {
+  return _runAutopilotSubmit();
+}
+
+async function _runAutopilotSubmit() {
   const niche = (document.getElementById('autoNicheInput')?.value || '').trim();
   const count = Number(document.getElementById('autoCountSelect')?.value || 1);
   const videoPolicy = document.getElementById('autoVideoPolicy')?.value || 'auto';
@@ -572,7 +576,7 @@ async function startAutopilot() {
   const btn = document.getElementById('autopilotRunBtn');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '正在启动...';
+    btn.textContent = '启动中...';
   }
   try {
     const job = await apiFetch('/api/jobs/autopilot', {
@@ -592,28 +596,59 @@ async function startAutopilot() {
     renderJobDock();
     renderAutopilotStage();
     ensureJobPolling();
-    showToast('AI 全自动选品流水线已启动', 'ok');
+    showToast('已开始 AI 自动选品', 'ok');
   } catch (err) {
     showToast(err.message, 'err');
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '启动 AI 全自动流水线';
+      btn.textContent = '开始自动选品';
     }
   }
 }
 
-function _resolveWorkflowSourceLabel(job = null) {
-  const srcMap = {
-    langflow_live_db: '7860 实时画布',
-    project_flow_json: '项目预置画布',
-    test_flow_override: '测试隔离画布',
-  };
-  if (job && job.flow_source && srcMap[job.flow_source]) {
-    return srcMap[job.flow_source];
+const NODE_LABEL_CN = {
+  EcomSourcing: '全网选品',
+  EcomCreative: '文案与主图',
+  EcomVideo: '商品视频',
+  EcomReviewRework: '审核质检',
+  EcomShopifyPublish: '准备上架',
+  sourcing: '全网选品',
+  creative: '文案与主图',
+  video: '商品视频',
+  review: '审核质检',
+  publish: '准备上架',
+};
+
+function pickQuickNiche(text) {
+  const input = document.getElementById('autoNicheInput');
+  if (input) {
+    input.value = text;
+    input.focus();
   }
-  return (activeWorkflowMeta && activeWorkflowMeta.source_label)
-    || (sysStatus && sysStatus.workflow && sysStatus.workflow.source_label)
-    || '项目预置画布';
+}
+
+function _mapStepTitle(step) {
+  const rawId = String(step.component_type || step.id || '').trim();
+  if (NODE_LABEL_CN[rawId]) return NODE_LABEL_CN[rawId];
+  const rawLbl = String(step.label || '').replace(/^\d+\.\s*/, '').trim();
+  return rawLbl.replace(/\s*\([^)]*\)/g, '').trim() || '处理中';
+}
+
+function _humanizeFeedText(txt) {
+  return String(txt || '')
+    .replace(/\s*\((?:Sourcing|Creative|Video|Review & Rework|Publish & ERP)\)/g, '')
+    .replace(/画布全链路执行完成，已进入人工审核台/g, '选品完成，已送入审核列表')
+    .replace(/（?保持\s*pending_review）?/g, '')
+    .replace(/\((?:offline_fallback|live_web|url_scrape|pending_review)\)/g, '')
+    .replace(/状态:\s*pending_review/g, '状态: 待审核')
+    .replace(/\['de',\s*'ja'\]/g, '德语 / 日语')
+    .replace(/\|\s*直达:\s*\/\?page=review[^\s|]*/g, '')
+    .replace(/768P\s*标清/g, '标清')
+    .replace(/2K\s*超清/g, '超清')
+    .replace(/768P/g, '标清')
+    .replace(/2K/g, '超清')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 function renderAutopilotStage() {
@@ -627,21 +662,55 @@ function renderAutopilotStage() {
   const isBusy = !!(job && (job.status === 'queued' || job.status === 'running'));
   if (btn) {
     btn.disabled = isBusy;
-    btn.textContent = isBusy ? '全自动运行中...' : '启动 AI 全自动流水线';
+    btn.textContent = isBusy ? '自动选品中...' : '开始自动选品';
   }
 
-  const wfNodes = (activeWorkflowMeta && Array.isArray(activeWorkflowMeta.nodes)) ? activeWorkflowMeta.nodes : [];
-  const dynamicPreviewSteps = wfNodes.map(n => ({
-    id: n.id,
-    label: n.display_name || n.component_type || n.id,
-    status: 'pending',
-    summary: (n.description || '按当前画布拓扑待调度').slice(0, 48),
-  }));
-  const steps = (job && Array.isArray(job.steps) && job.steps.length) ? job.steps : dynamicPreviewSteps;
-  const wfSourceLabel = _resolveWorkflowSourceLabel(job);
-  const wfName = (job && job.flow_name) || (activeWorkflowMeta && activeWorkflowMeta.flow_name) || '跨境电商 AI 全链路工作流';
-  const wfNodeCnt = steps.length || (activeWorkflowMeta && activeWorkflowMeta.node_count) || 0;
+  // 空闲态彻底移除工程节点说明卡与说明书，直接展示最近选品记录
+  if (!job) {
+    const recentItems = allProducts.slice(0, 6);
+    const recentRowsHtml = recentItems.map(p => {
+      const thumb = getThumbUrl(p);
+      const meta = STATUS_META[p.status] || { label: '处理中', cls: 'badge-pending' };
+      return `
+        <tr onclick="goPage('review', {filter:'all', productId:'${escapeHtml(p.product_id)}'})">
+          <td>
+            <div class="prod-cell">
+              ${renderThumb(thumb, 'thumb-40')}
+              <div style="min-width:0;">
+                <div class="prod-name" title="${escapeHtml(p.raw_title)}">${escapeHtml(p.raw_title)}</div>
+                <div class="prod-id tabular">${escapeHtml(p.product_id)}</div>
+              </div>
+            </div>
+          </td>
+          <td class="tabular">${p.sourcing?.score ?? 0} 分</td>
+          <td class="tabular" style="color:var(--accent-green);font-weight:600;">${p.sourcing?.estimated_margin_pct ?? 0}%</td>
+          <td><span class="badge ${meta.cls}"><span class="badge-dot"></span>${meta.label}</span></td>
+          <td style="text-align:right;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); goPage('review', {filter:'all', productId:'${escapeHtml(p.product_id)}'})">去审核</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+    stageEl.innerHTML = `
+      <div class="card">
+        <div class="card-head">
+          <h2>最近选品记录</h2>
+          <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${allProducts.length} 款</span>
+        </div>
+        ${recentItems.length ? `
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>商品</th><th>评分</th><th>毛利</th><th>状态</th><th style="text-align:right;">操作</th></tr></thead>
+              <tbody>${recentRowsHtml}</tbody>
+            </table>
+          </div>
+        ` : `<div class="empty-center" style="min-height:140px;"><span>暂无记录</span></div>`}
+      </div>
+    `;
+    return;
+  }
 
+  const steps = Array.isArray(job.steps) ? job.steps : [];
   const stepsHtml = steps.map((s, idx) => {
     const cls = s.status === 'running' ? 'is-running' : s.status === 'done' ? 'is-done' : s.status === 'failed' ? 'is-failed' : '';
     const dotHtml = s.status === 'running'
@@ -652,46 +721,27 @@ function renderAutopilotStage() {
           ? '<span class="dot dot-err" style="flex-shrink:0;"></span>'
           : '<span class="dot dot-muted" style="flex-shrink:0;"></span>';
     const durTxt = Number(s.duration_ms || 0) > 0 ? `${(s.duration_ms / 1000).toFixed(1)}s` : '';
-    const cleanLabel = String(s.label || '').replace(/^\d+\.\s*/, '');
+    const cleanLabel = _mapStepTitle(s);
+    const stepSub = _humanizeFeedText(s.summary) || (s.status === 'done' ? '已完成' : s.status === 'running' ? '进行中' : s.status === 'failed' ? '异常' : '待执行');
     return `
       <div class="step-node ${cls}">
         <div class="step-node-top">
           <span class="step-node-idx tabular">${dotHtml}<span>${idx + 1}. ${escapeHtml(cleanLabel)}</span></span>
           ${durTxt ? `<span class="tabular" style="font-size:11px;color:var(--text-secondary);flex-shrink:0;">${durTxt}</span>` : ''}
         </div>
-        <div class="step-node-summary">${escapeHtml(s.summary || '按当前画布拓扑待调度')}</div>
+        <div class="step-node-summary">${escapeHtml(stepSub)}</div>
       </div>
     `;
   }).join('');
-
-  if (!job) {
-    const stepperOrEmpty = steps.length
-      ? `<div class="pipeline-stepper">${stepsHtml}</div>`
-      : `<div class="card card-pad" style="color:var(--text-secondary);font-size:12.5px;">正在读取当前 Langflow 画布拓扑...</div>`;
-    stageEl.innerHTML = `
-      <div class="wf-engine-bar">
-        <span class="wf-engine-pill">
-          <span class="dot dot-ok"></span>
-          <span>执行引擎：Langflow DAG · ${escapeHtml(wfSourceLabel)}（${wfNodeCnt} 个画布节点）</span>
-        </span>
-        <span>${escapeHtml(wfName)}</span>
-      </div>
-      ${stepperOrEmpty}
-      <div class="card card-pad" style="color:var(--text-secondary);font-size:12.5px;line-height:1.6;">
-        点击上方「启动 AI 全自动流水线」后，将直接按当前 Langflow 画布有向无环图（DAG）实时调度上方节点，完成选品、生图、视频 ROI 决策并自动送入待审核台；侧边栏可随时打开画布调整节点连线与参数。
-      </div>
-    `;
-    return;
-  }
 
   const limitCny = Math.max(0.01, Number(job.budget_limit_cny || 0.5));
   const spentCny = Number(job.spent_cny || 0);
   const budgetPct = Math.min(100, Math.round((spentCny / limitCny) * 100));
   const stateMeta = job.status === 'completed'
-    ? { cls: 'badge-published', txt: '全链路已完成' }
+    ? { cls: 'badge-published', txt: '已完成' }
     : job.status === 'failed'
       ? { cls: 'badge-failed', txt: '执行失败' }
-      : { cls: 'badge-draft', txt: `${escapeHtml(job.stage || '执行中')} · ${job.progress}%` };
+      : { cls: 'badge-draft', txt: `${escapeHtml(job.stage || '选品中')} · ${job.progress}%` };
 
   const eventsHtml = (job.events || []).slice().reverse().map(ev => {
     const linksHtml = (ev.links || []).length ? `
@@ -703,16 +753,16 @@ function renderAutopilotStage() {
       <div class="feed-media-row">
         ${ev.media_urls.map(u => String(u).endsWith('.mp4')
           ? `<video src="${escapeHtml(u)}" muted playsinline preload="metadata" class="feed-media-thumb" style="cursor:pointer;" onclick="openVideoLightbox('${escapeHtml(u)}')"></video>`
-          : `<img src="${escapeHtml(u)}" class="feed-media-thumb" onclick="openLightbox('${escapeHtml(u)}')" alt="实时生成素材" />`).join('')}
+          : `<img src="${escapeHtml(u)}" class="feed-media-thumb" onclick="openLightbox('${escapeHtml(u)}')" alt="商品主图" />`).join('')}
       </div>
     ` : '';
     return `
       <div class="feed-item">
         <div class="feed-item-head">
-          <span>${escapeHtml(ev.title)}</span>
+          <span>${escapeHtml(_humanizeFeedText(ev.title))}</span>
           <span class="tabular" style="font-size:11px;color:var(--text-muted);">${escapeHtml(ev.ts || '')}</span>
         </div>
-        ${ev.detail ? `<div class="feed-item-detail">${escapeHtml(ev.detail)}</div>` : ''}
+        ${ev.detail ? `<div class="feed-item-detail">${escapeHtml(_humanizeFeedText(ev.detail))}</div>` : ''}
         ${linksHtml}
         ${mediaHtml}
       </div>
@@ -727,9 +777,9 @@ function renderAutopilotStage() {
         <div class="autopilot-prod-card">
           <div class="autopilot-prod-top">
             <strong class="tabular">${escapeHtml(pid)}</strong>
-            <span class="badge badge-pending">正在落盘</span>
+            <span class="badge badge-pending">生成中</span>
           </div>
-          <div style="font-size:11.5px;color:var(--text-secondary);">商品文案与媒体生成中，完成后可直达验收...</div>
+          <div style="font-size:11.5px;color:var(--text-secondary);">正在生成文案与素材...</div>
         </div>
       `;
     }
@@ -759,25 +809,24 @@ function renderAutopilotStage() {
   stageEl.innerHTML = `
     <div class="autopilot-summary-bar">
       <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;">
-        <strong style="font-size:13.5px;color:var(--text);">${escapeHtml(job.title || '全自动选品流水线')}</strong>
+        <strong style="font-size:13.5px;color:var(--text);">${escapeHtml(job.title || 'AI 自动选品')}</strong>
         <span class="badge ${stateMeta.cls}">${isBusy ? '<span class="pulse-dot"></span>' : '<span class="badge-dot"></span>'}${stateMeta.txt}</span>
-        <span class="badge badge-neutral" style="cursor:default;">Langflow DAG · ${escapeHtml(wfSourceLabel)}（${wfNodeCnt} 节点）</span>
-        <span class="tabular" style="font-size:12px;color:var(--text-secondary);">已耗时 ${job.elapsed_sec}s</span>
+        <span class="tabular" style="font-size:12px;color:var(--text-secondary);">耗时 ${job.elapsed_sec}s</span>
       </div>
       <div class="autopilot-budget-meter tabular">
-        <span style="font-size:11.5px;color:var(--text-secondary);">费用 ¥${spentCny.toFixed(3)} / 上限 ¥${Number(job.budget_limit_cny || 0.5).toFixed(2)}</span>
+        <span style="font-size:11.5px;color:var(--text-secondary);">费用 ¥${spentCny.toFixed(3)} / ¥${Number(job.budget_limit_cny || 0.5).toFixed(2)}</span>
         <div class="autopilot-budget-track"><div class="autopilot-budget-fill" style="width:${budgetPct}%;"></div></div>
       </div>
     </div>
     <div class="pipeline-stepper">${stepsHtml}</div>
     <div class="autopilot-split">
       <div class="card card-pad">
-        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">实时调研证据与执行日志</div>
-        <div class="evidence-feed">${eventsHtml || '<div style="font-size:12px;color:var(--text-muted);">等待事件写入...</div>'}</div>
+        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">执行动态与调研依据</div>
+        <div class="evidence-feed">${eventsHtml || '<div style="font-size:12px;color:var(--text-muted);">等待执行...</div>'}</div>
       </div>
       <div class="card card-pad">
-        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">本轮产出品 (${pids.length})</div>
-        <div class="autopilot-output-list">${outCardsHtml || '<div style="font-size:12px;color:var(--text-muted);">选品建档中...</div>'}</div>
+        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">产出商品 (${pids.length})</div>
+        <div class="autopilot-output-list">${outCardsHtml || '<div style="font-size:12px;color:var(--text-muted);">生成中...</div>'}</div>
       </div>
     </div>
   `;
@@ -917,8 +966,8 @@ function renderDiscoverList() {
         <span class="badge badge-published tabular">${Number(it.score || 88)} 分</span>
       </div>
       <div class="discover-meta tabular">
-        <span>采购 $${Number(it.estimated_cost_usd || 9).toFixed(1)} → 建议 $${Number(it.suggested_price_usd || 39).toFixed(2)}</span>
-        <span style="color:var(--accent-green);font-weight:600;">填入词 →</span>
+        <span>采购 ${formatMoney(it.estimated_cost_usd || 9, 1)} → 建议 ${formatMoney(it.suggested_price_usd || 39, 2)}</span>
+        <span style="color:var(--accent-green);font-weight:600;">选用 →</span>
       </div>
       <div class="discover-reason">${escapeHtml(it.trend_reason || '')}</div>
     </button>
@@ -950,13 +999,13 @@ function applyDiscoveryItem(idx) {
     autoGrow(vidEl, 64, 180);
     updateCharCount('createVidCharCount', vidEl.value);
   }
-  showToast(`已填入「${it.title}」与图/视频导演词`, 'ok');
+  showToast(`已填入「${it.title}」`, 'ok');
 }
 
 async function discoverProducts() {
   const btn = document.getElementById('discoverBtn');
   const niche = document.getElementById('discoverNiche')?.value || '';
-  if (btn) { btn.disabled = true; btn.textContent = '发掘中...'; }
+  if (btn) { btn.disabled = true; btn.textContent = '推荐中...'; }
   try {
     const res = await apiFetch('/api/sourcing/discover', {
       method: 'POST',
@@ -966,12 +1015,12 @@ async function discoverProducts() {
     if (res && Array.isArray(res.items) && res.items.length) {
       discoverItems = res.items;
       renderDiscoverList();
-      showToast('AI 已发掘 3 个蓝海高毛利选品', 'ok');
+      showToast('已更新选品推荐', 'ok');
     }
   } catch (err) {
     showToast(err.message, 'err');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'AI 自动选品'; }
+    if (btn) { btn.disabled = false; btn.textContent = '换一批'; }
   }
 }
 
@@ -1713,30 +1762,30 @@ function renderProductDetail(p, animateGallery = false) {
     imgListForVideo.length ? `
       <div class="vframe-bar">
         <span class="vframe-lbl ${videoAnchor ? 'is-locked' : ''}">
-          ${videoAnchor ? `锁定首帧 · 图 #${imgIdxMap[videoAnchor.asset_id]}` : '纯文生模式（不绑定主图）'}
+          ${videoAnchor ? `首帧 · 图 #${imgIdxMap[videoAnchor.asset_id]}` : '不绑主图'}
         </span>
         <div class="vframe-list">
           ${imgListForVideo.map(img => {
             const isSel = !!(videoAnchor && videoAnchor.asset_id === img.asset_id);
             return `
-              <button type="button" class="vframe-chip ${isSel ? 'active' : ''}" title="点击以图 #${imgIdxMap[img.asset_id]} 为视频首帧（图生视频）" onclick="selectVideoSourceAsset('${p.product_id}', '${img.asset_id}', true)">
+              <button type="button" class="vframe-chip ${isSel ? 'active' : ''}" title="以图 #${imgIdxMap[img.asset_id]} 为首帧" onclick="selectVideoSourceAsset('${p.product_id}', '${img.asset_id}', true)">
                 <img src="${escapeHtml(img.preview_url)}" alt="图 #${imgIdxMap[img.asset_id]}" />
                 <span>图 #${imgIdxMap[img.asset_id]}</span>
               </button>
             `;
           }).join('')}
-          <button type="button" class="vframe-chip vframe-chip-text ${!d.videoUseFirstFrame ? 'active' : ''}" title="仅根据文字提示词自由生成（不参考主图）" onclick="selectVideoSourceAsset('${p.product_id}', '', false)">纯文生</button>
+          <button type="button" class="vframe-chip vframe-chip-text ${!d.videoUseFirstFrame ? 'active' : ''}" onclick="selectVideoSourceAsset('${p.product_id}', '', false)">不用主图</button>
         </div>
       </div>
     ` : `
       <div class="vframe-bar">
-        <span class="vframe-lbl">暂无候选主图，将使用纯文生模式</span>
+        <span class="vframe-lbl">暂无主图，直接生成视频</span>
       </div>
     `
   ) : '';
   const placeholderTxt = isVidTab
-    ? (videoAnchor ? `已锁定图 #${imgIdxMap[videoAnchor.asset_id]} 为首帧：输入运镜与光影动态描述（Ctrl+Enter 生成）` : '纯文生模式：输入完整画面与镜头运动描述（Ctrl+Enter 生成）')
-    : '输入生图完整提示词，支持长段多行粘贴自适应显示（Ctrl+Enter 生成）';
+    ? (videoAnchor ? `输入视频运镜词` : '输入视频画面描述')
+    : '输入生图提示词';
 
   const aggGroups = aggregateStageCosts(p.costs || []);
   const grandTotalMs = aggGroups.reduce((sum, g) => sum + g.totalDurationMs, 0);
@@ -1783,9 +1832,9 @@ function renderProductDetail(p, animateGallery = false) {
   const inspectorTab = ['listing', 'pricing', 'obs'].includes(d.inspectorTab) ? d.inspectorTab : 'listing';
   const compStatus = p.sourcing?.compliance_status || 'green';
   const compHits = p.sourcing?.compliance_hits || [];
-  const compReason = p.sourcing?.compliance_reason || '未发现明显侵权或违禁词风险';
+  const compReason = p.sourcing?.compliance_reason || '无侵权及违禁词风险';
   const compCls = compStatus === 'red' ? 'is-red' : compStatus === 'yellow' ? 'is-yellow' : 'is-green';
-  const compLabel = compStatus === 'red' ? '高危合规拦截（禁止上架）' : compStatus === 'yellow' ? '合规复核提示' : '合规通过 · 可上架自研商城';
+  const compLabel = compStatus === 'red' ? '高危拦截 · 禁止上架' : compStatus === 'yellow' ? '合规提醒' : '合规通过 · 可上架';
   const compHitsHtml = compHits.length
     ? `<div class="hit-chip-list">${compHits.map(h => `<span class="hit-chip">${escapeHtml(h)}</span>`).join('')}</div>`
     : '';
@@ -1799,7 +1848,7 @@ function renderProductDetail(p, animateGallery = false) {
 
   const storeUrl = p.shopify_storefront_url || `/store/products/${p.product_id}`;
   const storeLinkHtml = (p.status === 'published')
-    ? `<a href="${escapeHtml(storeUrl)}" target="_blank" style="color:var(--accent-green);font-weight:600;">${p.publish_channel === 'shopify' ? 'Shopify 前台 ↗' : '自研商城前台 ↗'}</a>`
+    ? `<a href="${escapeHtml(storeUrl)}" target="_blank" style="color:var(--accent-green);font-weight:600;">${p.publish_channel === 'shopify' ? '外部店铺 ↗' : '商城主页 ↗'}</a>`
     : ((p.status === 'draft' && p.shopify_admin_url)
       ? `<span style="color:var(--accent-blue);font-weight:600;">已存草稿</span>`
       : '<span style="color:var(--text-muted);">未上架</span>');
@@ -1814,24 +1863,24 @@ function renderProductDetail(p, animateGallery = false) {
 
   const listingContentHtml = curLocCopy ? `
     <div>
-      <div class="sub-lbl"><span>${previewLocale === 'de' ? '德语标题 (DE)' : '日语标题 (JA)'}</span><button type="button" class="link-btn" onclick="setPreviewLocale('${p.product_id}', 'en')">切回英文编辑</button></div>
+      <div class="sub-lbl"><span>${previewLocale === 'de' ? '德语标题' : '日语标题'}</span><button type="button" class="link-btn" onclick="setPreviewLocale('${p.product_id}', 'en')">切回英语</button></div>
       <div style="font-size:13px;font-weight:600;color:var(--text);padding:8px 10px;border-radius:8px;background:var(--surface-sub);border:1px solid var(--border);">${escapeHtml(curLocCopy.title || '')}</div>
     </div>
     <div>
-      <div class="sub-lbl"><span>本地化五点卖点</span><span class="tabular">${locBullets.length} 条</span></div>
+      <div class="sub-lbl"><span>五点卖点</span><span class="tabular">${locBullets.length} 条</span></div>
       <ul class="bullet-list">${locBulletsHtml}</ul>
     </div>
     <div>
-      <div class="sub-lbl"><span>本地化详情摘要</span></div>
+      <div class="sub-lbl"><span>详情正文</span></div>
       <div class="desc-preview">${escapeHtml(htmlToPlainText(curLocCopy.description_html || ''))}</div>
     </div>
   ` : (previewLocale !== 'en' ? `
     <div style="padding:14px;border-radius:9px;border:1px dashed var(--border-strong);text-align:center;color:var(--text-secondary);font-size:12px;">
-      暂无该语种本地化文案，请点击上方「生成德语 / 日语」按钮一键生成。
+      暂无该语种文案
     </div>
   ` : `
     <div>
-      <div class="sub-lbl"><span>前台英文标题</span></div>
+      <div class="sub-lbl"><span>英文标题</span></div>
       <div class="inline-row" style="margin-top:0;">
         <input id="title_${p.product_id}" class="input" value="${escapeHtml(p.listing?.title || '')}" />
         <button class="btn btn-primary btn-sm" onclick="saveTitle('${p.product_id}')">保存</button>
@@ -1846,21 +1895,21 @@ function renderProductDetail(p, animateGallery = false) {
         <span>英文五点卖点</span>
         <span style="display:inline-flex;align-items:center;gap:8px;">
           <span class="tabular">${bulletItems.length} 条</span>
-          <button type="button" class="link-btn" onclick="toggleBulletsEdit('${p.product_id}')">${d.editingBullets ? '取消编辑' : '编辑卖点'}</button>
+          <button type="button" class="link-btn" onclick="toggleBulletsEdit('${p.product_id}')">${d.editingBullets ? '取消' : '编辑卖点'}</button>
         </span>
       </div>
       ${d.editingBullets ? `
         <div style="display:flex;flex-direction:column;gap:8px;">
-          <textarea id="bulletsEdit_${p.product_id}" class="bullets-textarea" placeholder="每行一条英文卖点" oninput="onBulletsDraftInput('${p.product_id}', this.value)">${escapeHtml(d.bulletsText || '')}</textarea>
+          <textarea id="bulletsEdit_${p.product_id}" class="bullets-textarea" placeholder="每行一条卖点" oninput="onBulletsDraftInput('${p.product_id}', this.value)">${escapeHtml(d.bulletsText || '')}</textarea>
           <div style="display:flex;justify-content:flex-end;gap:6px;">
             <button type="button" class="btn btn-ghost btn-sm" onclick="toggleBulletsEdit('${p.product_id}', false)">取消</button>
-            <button type="button" class="btn btn-primary btn-sm" onclick="saveBullets('${p.product_id}')">保存并重检</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="saveBullets('${p.product_id}')">保存</button>
           </div>
         </div>
       ` : (bulletsHtml ? `<ul class="bullet-list">${bulletsHtml}</ul>` : '<div style="font-size:12px;color:var(--text-muted);">暂无英文卖点</div>')}
     </div>
     ${targetAudience ? `<div><div class="sub-lbl"><span>目标客群</span></div><div style="font-size:12.5px;color:var(--text-soft);line-height:1.5;">${escapeHtml(targetAudience)}</div></div>` : ''}
-    ${seoTagsHtml ? `<div><div class="sub-lbl"><span>SEO 标签</span></div><div class="tag-list">${seoTagsHtml}</div></div>` : ''}
+    ${seoTagsHtml ? `<div><div class="sub-lbl"><span>搜索标签</span></div><div class="tag-list">${seoTagsHtml}</div></div>` : ''}
     ${descPlain ? `<div><div class="sub-lbl"><span>详情正文</span><button type="button" class="link-btn" onclick="openDescModal('${p.product_id}')">完整详情</button></div><div class="desc-preview">${escapeHtml(descPlain)}</div></div>` : ''}
   `);
 
@@ -1876,9 +1925,9 @@ function renderProductDetail(p, animateGallery = false) {
     <div class="locale-box">
       <div class="locale-row">
         <div class="locale-pills">
-          <button type="button" class="locale-pill ${previewLocale === 'en' ? 'active' : 'ready'}" onclick="setPreviewLocale('${p.product_id}', 'en')">EN 英文</button>
-          <button type="button" class="locale-pill ${previewLocale === 'de' ? 'active' : (hasDe ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'de')">DE ${hasDe ? '✓' : '待生成'}</button>
-          <button type="button" class="locale-pill ${previewLocale === 'ja' ? 'active' : (hasJa ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'ja')">JA ${hasJa ? '✓' : '待生成'}</button>
+          <button type="button" class="locale-pill ${previewLocale === 'en' ? 'active' : 'ready'}" onclick="setPreviewLocale('${p.product_id}', 'en')">英语</button>
+          <button type="button" class="locale-pill ${previewLocale === 'de' ? 'active' : (hasDe ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'de')">德语 ${hasDe ? '✓' : '待生成'}</button>
+          <button type="button" class="locale-pill ${previewLocale === 'ja' ? 'active' : (hasJa ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'ja')">日语 ${hasJa ? '✓' : '待生成'}</button>
         </div>
         <button type="button" class="btn btn-secondary btn-sm" ${isLocalizing ? 'disabled' : ''} onclick="localizeProduct('${p.product_id}')">${isLocalizing ? '生成中...' : '生成德语 / 日语'}</button>
       </div>
@@ -1890,25 +1939,25 @@ function renderProductDetail(p, animateGallery = false) {
   const pricingBodyHtml = `
     <div class="pricing-grid">
       <div class="pricing-field">
-        <label for="priceInput_sell_${p.product_id}">自研商城售价 ($ USD)</label>
+        <label for="priceInput_sell_${p.product_id}">商城售价（美元）</label>
         <input id="priceInput_sell_${p.product_id}" class="input tabular" type="number" step="0.5" min="1" value="${pricingDraft.selling_price_usd}" oninput="onPricingInput('${p.product_id}', 'selling_price_usd', this.value)" />
       </div>
       <div class="pricing-field">
-        <label for="priceInput_ship_${p.product_id}">头程物流运费 ($ USD)</label>
+        <label for="priceInput_ship_${p.product_id}">物流运费（美元）</label>
         <input id="priceInput_ship_${p.product_id}" class="input tabular" type="number" step="0.5" min="0" value="${pricingDraft.shipping_cost_usd}" oninput="onPricingInput('${p.product_id}', 'shipping_cost_usd', this.value)" />
       </div>
       <div class="pricing-field">
-        <label for="priceInput_pay_${p.product_id}">收单手续费率 (%)</label>
+        <label for="priceInput_pay_${p.product_id}">收单费率（%）</label>
         <input id="priceInput_pay_${p.product_id}" class="input tabular" type="number" step="0.1" min="0" value="${pricingDraft.payment_fee_pct}" oninput="onPricingInput('${p.product_id}', 'payment_fee_pct', this.value)" />
       </div>
       <div class="pricing-field">
-        <label for="priceInput_ad_${p.product_id}">预设广告占比 (%)</label>
+        <label for="priceInput_ad_${p.product_id}">广告占比（%）</label>
         <input id="priceInput_ad_${p.product_id}" class="input tabular" type="number" step="1" min="0" max="80" value="${pricingDraft.ad_spend_pct}" oninput="onPricingInput('${p.product_id}', 'ad_spend_pct', this.value)" />
       </div>
     </div>
     <div id="profitPreview_${p.product_id}" class="profit-card">${renderProfitPreviewHtml(p, pricingDraft)}</div>
     <div style="display:flex;justify-content:flex-end;">
-      <button type="button" class="btn btn-primary btn-sm" onclick="savePricing('${p.product_id}')">保存定价并同步前台</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="savePricing('${p.product_id}')">保存定价</button>
     </div>
   `;
 
@@ -1916,10 +1965,10 @@ function renderProductDetail(p, animateGallery = false) {
   const videoDec = p.sourcing?.video_decision;
   const reworks = p.rework_history || [];
   const researchLabel = p.sourcing?.research_mode === 'live_web'
-    ? '实时互联网检索'
+    ? '全网搜索'
     : p.sourcing?.research_mode === 'url_scrape'
-      ? '竞品链接实时抓取'
-      : '离线缓存依据';
+      ? '链接抓取'
+      : '本地缓存';
 
   const wfMem = p.workflow_memory || {};
   const vb = wfMem.visual_brief || {};
@@ -1998,8 +2047,8 @@ function renderProductDetail(p, animateGallery = false) {
     ${evidences.length ? `
       <div class="meta-insight-card">
         <div class="sub-lbl" style="margin-bottom:0;">
-          <span>市场调研依据（${researchLabel}）</span>
-          <span class="tabular">${evidences.length} 条</span>
+          <span>市场调研依据</span>
+          <span class="tabular">${researchLabel} · ${evidences.length} 条</span>
         </div>
         <div class="evidence-links">
           ${evidences.map(ev => `<a class="evidence-link" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">${escapeHtml(ev.title || ev.url)} ↗</a>`).join('')}
@@ -2012,34 +2061,38 @@ function renderProductDetail(p, animateGallery = false) {
           <span>打回返工历史</span>
           <span class="tabular">共 ${reworks.length} 轮</span>
         </div>
-        ${reworks.slice().reverse().map(rw => `
-          <div class="rework-history-item">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-              <strong class="tabular">第 ${rw.round_no} 轮 · ${escapeHtml((rw.routed_targets || []).join(' / '))}</strong>
-              <span class="badge ${rw.status === 'completed' ? 'badge-published' : rw.status === 'failed' ? 'badge-failed' : 'badge-draft'}">${rw.status === 'completed' ? '已完成' : rw.status === 'failed' ? '失败' : '返工中'}</span>
-            </div>
-            ${rw.feedback_text ? `<div style="color:var(--text);">${escapeHtml(rw.feedback_text)}</div>` : ''}
-            ${rw.routing_reason ? `<div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(rw.routing_reason)}</div>` : ''}
-            ${rw.reference_image_url ? `
-              <div style="display:flex;align-items:center;gap:8px;margin-top:2px;">
-                <img src="${escapeHtml(rw.reference_image_url)}" style="width:42px;height:42px;border-radius:6px;object-fit:cover;cursor:zoom-in;border:1px solid var(--border);" onclick="openLightbox('${escapeHtml(rw.reference_image_url)}')" alt="打回参考图" />
-                <span style="font-size:11px;color:var(--text-secondary);">附带以图生图参考图（点击放大）</span>
+        ${reworks.slice().reverse().map(rw => {
+          const rwTargetCn = { copy: '文案', image: '主图', video: '视频' };
+          const rwTargetsTxt = (rw.routed_targets || []).map(t => rwTargetCn[t] || t).join(' / ');
+          return `
+            <div class="rework-history-item">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <strong class="tabular">第 ${rw.round_no} 轮 · ${escapeHtml(rwTargetsTxt)}</strong>
+                <span class="badge ${rw.status === 'completed' ? 'badge-published' : rw.status === 'failed' ? 'badge-failed' : 'badge-draft'}">${rw.status === 'completed' ? '已完成' : rw.status === 'failed' ? '失败' : '返工中'}</span>
               </div>
-            ` : ''}
-          </div>
-        `).join('')}
+              ${rw.feedback_text ? `<div style="color:var(--text);">${escapeHtml(rw.feedback_text)}</div>` : ''}
+              ${rw.routing_reason ? `<div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(rw.routing_reason)}</div>` : ''}
+              ${rw.reference_image_url ? `
+                <div style="display:flex;align-items:center;gap:8px;margin-top:2px;">
+                  <img src="${escapeHtml(rw.reference_image_url)}" style="width:42px;height:42px;border-radius:6px;object-fit:cover;cursor:zoom-in;border:1px solid var(--border);" onclick="openLightbox('${escapeHtml(rw.reference_image_url)}')" alt="参考图" />
+                  <span style="font-size:11px;color:var(--text-secondary);">参考图</span>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')}
       </div>
     ` : ''}
   `;
 
   const obsBodyHtml = `
     <div class="obs-summary-bar tabular">
-      <span>累计制作费用 <strong>${formatMoney(p.total_cost_usd, 3)}</strong></span>
-      <span>链路总耗时 <strong>${formatDuration(grandTotalMs)}</strong></span>
+      <span>累计费用 <strong>${formatMoney(p.total_cost_usd, 3)}</strong></span>
+      <span>总耗时 <strong>${formatDuration(grandTotalMs)}</strong></span>
     </div>
     <table class="table">
       <thead><tr><th>环节</th><th>模型</th><th>总耗时</th><th>总费用</th><th></th></tr></thead>
-      <tbody>${aggRowsHtml || '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">暂无调用记录</td></tr>'}</tbody>
+      <tbody>${aggRowsHtml || '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">暂无记录</td></tr>'}</tbody>
     </table>
     ${obsExtraHtml}
   `;
@@ -2056,9 +2109,9 @@ function renderProductDetail(p, animateGallery = false) {
       <button class="btn btn-secondary btn-sm" ${isReworking ? 'disabled' : ''} onclick="rejectProduct('${p.product_id}')">淘汰</button>
       <button class="btn btn-danger-ghost btn-sm" onclick="deleteProduct('${p.product_id}')">删除</button>
       <button type="button" class="btn btn-secondary btn-sm" ${isReworking ? 'disabled' : ''} onclick="openReworkModal('${p.product_id}')">打回返工</button>
-      <button class="btn btn-ghost btn-sm" ${isReworking ? 'disabled' : ''} title="外接推送至 Shopify" onclick="publishProduct('${p.product_id}', true, 'shopify')">推 Shopify</button>
+      <button class="btn btn-ghost btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', true, 'shopify')">同步外部店</button>
       <button class="btn btn-shopify-soft btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', false, 'self_hosted')">存草稿</button>
-      <button class="btn btn-shopify btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', true, 'self_hosted')">上架自研商城</button>
+      <button class="btn btn-shopify btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', true, 'self_hosted')">上架商城</button>
     `;
 
   const effPrice = p.effective_selling_price_usd || p.sourcing?.suggested_price_usd || 0;
@@ -2095,7 +2148,7 @@ function renderProductDetail(p, animateGallery = false) {
         if (activePendingVideos.length) {
           const latest = activePendingVideos[activePendingVideos.length - 1];
           const pctTxt = Number(latest.progress || 0) > 0 ? ` ${latest.progress}%` : '';
-          return `<div class="pending-video-box"><span class="error-box-msg">云端视频任务处理中（${escapeHtml(latest.task_id)}${pctTxt}），可零费用手动同步取回</span>${syncBtnHtml}</div>`;
+          return `<div class="pending-video-box"><span class="error-box-msg">云端视频处理中（${escapeHtml(latest.task_id)}${pctTxt}）</span>${syncBtnHtml}</div>`;
         }
         return '';
       })()}
@@ -2120,7 +2173,7 @@ function renderProductDetail(p, animateGallery = false) {
             id="composerPrompt_${p.product_id}"
             class="composer-textarea"
             rows="3"
-            placeholder="${isVidTab ? placeholderTxt : '输入生图完整提示词，支持长段粘贴或直接 Ctrl+V 贴入参考图以图生图（Ctrl+Enter 生成）'}"
+            placeholder="${isVidTab ? placeholderTxt : '输入生图提示词'}"
             oninput="onComposerInput('${p.product_id}', this)"
             onkeydown="onComposerKey(event, '${p.product_id}')"
           >${escapeHtml(promptVal)}</textarea>
@@ -2139,12 +2192,12 @@ function renderProductDetail(p, animateGallery = false) {
                   <option value="4" ${Number(d.imageCount) === 4 ? 'selected' : ''}>4 张</option>
                 </select>
                 <input id="composerRefFile_${p.product_id}" type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="onRefFileChange(this, 'composer', '${p.product_id}')" />
-                <button type="button" class="btn btn-ghost btn-sm" title="上传参考效果图以图生图（也支持在文本框内直接 Ctrl+V 粘贴）" onclick="document.getElementById('composerRefFile_${p.product_id}').click()">参考图</button>
+                <button type="button" class="btn btn-ghost btn-sm" title="上传参考图" onclick="document.getElementById('composerRefFile_${p.product_id}').click()">参考图</button>
                 ${d.refImageUrl ? `
                   <span class="composer-ref-chip">
                     <img src="${escapeHtml(d.refImageUrl)}" onclick="openLightbox('${escapeHtml(d.refImageUrl)}')" alt="参考图" />
                     <span>参考图</span>
-                    <button type="button" class="composer-ref-clear" title="移除参考图" onclick="clearComposerRef('${p.product_id}')">×</button>
+                    <button type="button" class="composer-ref-clear" title="移除" onclick="clearComposerRef('${p.product_id}')">×</button>
                   </span>
                 ` : ''}
               ` : `
@@ -2152,13 +2205,13 @@ function renderProductDetail(p, animateGallery = false) {
                   <option value="adaptive" ${d.videoRatio === 'adaptive' ? 'selected' : ''}>跟随首帧</option>
                   <option value="16:9" ${d.videoRatio === '16:9' ? 'selected' : ''}>16:9 横屏</option>
                   <option value="9:16" ${d.videoRatio === '9:16' ? 'selected' : ''}>9:16 竖屏</option>
-                  <option value="1:1" ${d.videoRatio === '1:1' ? 'selected' : ''}>1:1 方图</option>
+                  <option value="1:1" ${d.videoRatio === '1:1' ? 'selected' : ''}>1:1 方形</option>
                   <option value="4:3" ${d.videoRatio === '4:3' ? 'selected' : ''}>4:3</option>
                   <option value="3:4" ${d.videoRatio === '3:4' ? 'selected' : ''}>3:4</option>
                 </select>
                 <select class="mini-select" onchange="updateComposerOpt('${p.product_id}', 'videoSize', this.value)">
-                  <option value="768P" ${d.videoSize === '768P' ? 'selected' : ''}>768P (¥0.09)</option>
-                  <option value="2K" ${d.videoSize === '2K' ? 'selected' : ''}>2K (¥0.22)</option>
+                  <option value="768P" ${d.videoSize === '768P' ? 'selected' : ''}>标清 ¥0.09</option>
+                  <option value="2K" ${d.videoSize === '2K' ? 'selected' : ''}>超清 ¥0.22</option>
                 </select>
               `}
             </div>
@@ -2399,6 +2452,9 @@ function ensureJobPolling() {
   }
 }
 
+const LOCALE_NAME_CN = { en: '英语', de: '德语', ja: '日语' };
+const CURRENCY_NAME_CN = { USD: '美元', EUR: '欧元', JPY: '日元', CNY: '人民币' };
+
 function renderOrdersPage() {
   const kpiWrap = document.getElementById('ordersKpiStrip');
   const tableWrap = document.getElementById('ordersTableWrap');
@@ -2413,9 +2469,9 @@ function renderOrdersPage() {
 
   kpiWrap.innerHTML = [
     { label: '累计订单', val: `${ordCnt} 单` },
-    { label: '自研商城营收', val: formatMoney(revUsd, 2) },
-    { label: '累计 AI 制作成本', val: formatMoney(aiCostUsd, 2) },
-    { label: 'AI 投入回报 ROI', val: roi },
+    { label: '商城总营收', val: formatMoney(revUsd, 2) },
+    { label: 'AI 制作成本', val: formatMoney(aiCostUsd, 2) },
+    { label: '投入回报 ROI', val: roi },
   ].map((c, idx) => `
     <div class="card kpi-cell spot-card stagger-in" style="--i:${idx};">
       <div class="kpi-label">${c.label}</div>
@@ -2427,8 +2483,8 @@ function renderOrdersPage() {
   if (!allOrders.length) {
     tableWrap.innerHTML = `
       <div class="empty-center" style="min-height:180px;">
-        <span>暂无独立站订单</span>
-        <a href="/store" target="_blank" class="btn btn-shopify btn-sm">前往自研商城体验下单 ↗</a>
+        <span>暂无订单</span>
+        <a href="/store" target="_blank" class="btn btn-shopify btn-sm">前往自研商城 ↗</a>
       </div>
     `;
     return;
@@ -2449,11 +2505,14 @@ function renderOrdersPage() {
           </tr>
         </thead>
         <tbody>
-          ${allOrders.map(o => `
+          ${allOrders.map(o => {
+            const locTxt = LOCALE_NAME_CN[String(o.locale || 'en').toLowerCase()] || '英语';
+            const currTxt = CURRENCY_NAME_CN[String(o.currency || 'USD').toUpperCase()] || '美元';
+            return `
             <tr onclick="openOrderModal('${escapeHtml(o.order_id)}')">
               <td style="white-space:nowrap;">
                 <div class="tabular"><strong>${escapeHtml(o.order_id)}</strong></div>
-                <div class="prod-id tabular">${escapeHtml((o.locale || 'en').toUpperCase())} · ${escapeHtml(o.currency || 'USD')}</div>
+                <div class="prod-id tabular">${locTxt} · ${currTxt}</div>
               </td>
               <td>
                 <div class="prod-name" title="${escapeHtml(o.product_title)}">${escapeHtml(o.product_title)}</div>
@@ -2470,7 +2529,8 @@ function renderOrdersPage() {
                 <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openOrderModal('${escapeHtml(o.order_id)}')">详情</button>
               </td>
             </tr>
-          `).join('')}
+          `;
+          }).join('')}
         </tbody>
       </table>
     </div>
@@ -2510,14 +2570,16 @@ function openOrderModal(orderId) {
   }
   const commPct = Number(emp?.commission_pct || 0);
   const commUsd = Math.max(0, orderNetUsd) * commPct / 100;
+  const locTxt = LOCALE_NAME_CN[String(o.locale || 'en').toLowerCase()] || '英语';
+  const currTxt = CURRENCY_NAME_CN[String(o.currency || 'USD').toUpperCase()] || '美元';
 
-  document.getElementById('stageModalTitle').textContent = `订单业财详情 · ${o.order_id}`;
+  document.getElementById('stageModalTitle').textContent = `订单详情 · ${o.order_id}`;
   const kpiEl = document.getElementById('stageModalKpis');
   kpiEl.style.display = 'grid';
   kpiEl.innerHTML = `
     <div class="modal-kpi"><div class="modal-kpi-lbl">订单实付</div><div class="modal-kpi-val tabular">${formatMoney(o.total_usd || 0, 2)}</div></div>
     <div class="modal-kpi"><div class="modal-kpi-lbl">购买数量</div><div class="modal-kpi-val tabular">${Number(o.quantity || 1)} 件</div></div>
-    <div class="modal-kpi"><div class="modal-kpi-lbl">本单贡献净利</div><div class="modal-kpi-val tabular" style="color:${orderNetUsd >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${formatMoney(orderNetUsd, 2)}</div></div>
+    <div class="modal-kpi"><div class="modal-kpi-lbl">本单净利</div><div class="modal-kpi-val tabular" style="color:${orderNetUsd >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${formatMoney(orderNetUsd, 2)}</div></div>
     <div class="modal-kpi"><div class="modal-kpi-lbl">${emp ? escapeHtml(emp.name) + '提成' : '归属提成'}</div><div class="modal-kpi-val tabular">${formatMoney(commUsd, 2)}</div></div>
   `;
 
@@ -2533,26 +2595,26 @@ function openOrderModal(orderId) {
     <div class="desc-modal-body" style="padding:12px 18px 14px;display:flex;flex-direction:column;gap:10px;">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;padding:8px 12px;border-radius:9px;background:var(--surface-sub);border:1px solid var(--border);font-size:12px;">
         <div><span style="color:var(--text-secondary);">商品：</span><strong>${escapeHtml(o.product_title)}</strong></div>
-        <div><span style="color:var(--text-secondary);">SKU / 仓库：</span><span class="tabular">${escapeHtml(inv?.sku || o.product_id)} · ${escapeHtml(inv?.warehouse || '深圳总仓')}</span></div>
+        <div><span style="color:var(--text-secondary);">SKU 与仓库：</span><span class="tabular">${escapeHtml(inv?.sku || o.product_id)} · ${escapeHtml(inv?.warehouse || '深圳总仓')}</span></div>
         <div><span style="color:var(--text-secondary);">客户：</span>${escapeHtml(o.customer_name)}（${escapeHtml(o.customer_email)}）</div>
-        <div><span style="color:var(--text-secondary);">国家 / 站点：</span>${escapeHtml(o.shipping_country)} · ${escapeHtml((o.locale || 'en').toUpperCase())} / ${escapeHtml(o.currency || 'USD')}</div>
+        <div><span style="color:var(--text-secondary);">国家与站点：</span>${escapeHtml(o.shipping_country)} · ${locTxt} / ${currTxt}</div>
         <div><span style="color:var(--text-secondary);">下单时间：</span><span class="tabular">${escapeHtml(o.created_at || '--')}</span></div>
-        <div><span style="color:var(--text-secondary);">归属成员：</span>${emp ? `${escapeHtml(emp.name)}（${escapeHtml(emp.department)} · ${commPct}%）` : '未分配'}</div>
+        <div><span style="color:var(--text-secondary);">负责人：</span>${emp ? `${escapeHtml(emp.name)}（${escapeHtml(emp.department)} · ${commPct}%）` : '未分配'}</div>
       </div>
 
       <div>
-        <h4 style="margin:0 0 6px;">业财自动拆账分录</h4>
+        <h4 style="margin:0 0 6px;">财务拆账明细</h4>
         <div class="table-wrap">
           <table class="table order-modal-table">
             <thead><tr><th>科目</th><th>金额</th><th>说明</th></tr></thead>
-            <tbody>${ledgerRows || '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">暂无关联财务分录</td></tr>'}</tbody>
+            <tbody>${ledgerRows || '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">暂无财务分录</td></tr>'}</tbody>
           </table>
         </div>
       </div>
 
       <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
-        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('erp');">去 ERP 业财核对</button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('review', {filter:'all', productId:'${escapeHtml(o.product_id)}'});">查看关联商品</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('erp');">去 ERP 核对</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('review', {filter:'all', productId:'${escapeHtml(o.product_id)}'});">查看商品</button>
         <a class="btn btn-shopify btn-sm" href="/store/products/${encodeURIComponent(o.product_id)}" target="_blank">打开商城页 ↗</a>
       </div>
     </div>
@@ -2569,7 +2631,7 @@ function setErpRole(role) {
   erpRole = ['admin', 'ops', 'supply_chain', 'finance'].includes(role) ? role : 'admin';
   renderErpPage();
   const roleNames = { admin: '管理员', ops: '运营视角', supply_chain: '供应链视角', finance: '财务视角' };
-  showToast(`已切换为「${roleNames[erpRole] || erpRole}」（接口将真校验该角色权限）`, 'info');
+  showToast(`已切换为「${roleNames[erpRole] || erpRole}」`, 'info');
 }
 
 function setErpFinFilter(cat) {
@@ -2590,8 +2652,8 @@ function renderErpPage() {
   ];
   const tabs = [
     ['supply', '供应链与库存'],
-    ['finance', '业财流水与 P&L'],
-    ['hr', '组织与人效'],
+    ['finance', '财务流水与盈亏'],
+    ['hr', '团队与绩效'],
   ];
   ctrl.innerHTML = `
     <div class="erp-role-pill">
@@ -2606,7 +2668,7 @@ function renderErpPage() {
   `;
 
   if (!erpData) {
-    stage.innerHTML = `<div class="empty-center">正在加载 ERP 业财数据...</div>`;
+    stage.innerHTML = `<div class="empty-center">加载中...</div>`;
     return;
   }
 
@@ -2618,14 +2680,14 @@ function renderErpPage() {
   if (erpTab === 'supply') {
     const kpis = [
       { label: '在管 SKU 数', val: `${erpData.sku_count || invList.length}` },
-      { label: '总可用库存', val: `${erpData.total_stock_units || 0} 件` },
-      { label: '低库存预警 SKU', val: `${erpData.low_stock_count || 0} 项` },
+      { label: '可用库存', val: `${erpData.total_stock_units || 0} 件` },
+      { label: '低库存预警', val: `${erpData.low_stock_count || 0} 项` },
       { label: '待入库采购单', val: `${erpData.pending_po_count || 0} 单` },
     ];
     const poRowsHtml = poList.map(po => {
       const isPending = po.status === 'pending';
       const triggerTag = po.trigger_type === 'auto_low_stock'
-        ? `<span class="badge badge-pending">低库存自动触发</span>`
+        ? `<span class="badge badge-pending">低库存触发</span>`
         : `<span class="badge badge-neutral">人工补货</span>`;
       const statusBadge = isPending
         ? `<span class="badge badge-draft"><span class="badge-dot"></span>待入库</span>`
@@ -2685,25 +2747,25 @@ function renderErpPage() {
       </div>
       <div class="card">
         <div class="card-head">
-          <h2>采购补货单（低库存自动生成与入库核销）</h2>
+          <h2>采购补货单</h2>
           <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${poList.length} 单</span>
         </div>
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th>采购单号</th><th>SKU 与供应商</th><th>触发方式</th><th>补货量</th><th>采购总额</th><th>状态</th><th>经办与时间</th><th style="text-align:right;">操作</th></tr></thead>
-            <tbody>${poRowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无采购补货单（库存跌破安全线或手动补货将在此生成）</td></tr>'}</tbody>
+            <tbody>${poRowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无采购单</td></tr>'}</tbody>
           </table>
         </div>
       </div>
       <div class="card">
         <div class="card-head">
-          <h2>SKU 库存台账与负责人归属</h2>
+          <h2>SKU 库存台账</h2>
           <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${invList.length} 个 SKU</span>
         </div>
         <div class="table-wrap">
           <table class="table">
-            <thead><tr><th>SKU 编码</th><th>商品与仓库安全线</th><th>业务负责人</th><th>实时库存</th><th>参考采购价</th><th style="text-align:right;">操作</th></tr></thead>
-            <tbody>${invRowsHtml || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无库存台账</td></tr>'}</tbody>
+            <thead><tr><th>SKU 编码</th><th>商品与仓库</th><th>负责人</th><th>实时库存</th><th>采购单价</th><th style="text-align:right;">操作</th></tr></thead>
+            <tbody>${invRowsHtml || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无库存记录</td></tr>'}</tbody>
           </table>
         </div>
       </div>
@@ -2714,18 +2776,18 @@ function renderErpPage() {
   if (erpTab === 'finance') {
     const kpis = [
       { label: '销售总收入', val: formatMoney(fin.revenue_usd || 0, 2) },
-      { label: '经营净利润 (P&L)', val: formatMoney(fin.operating_net_profit_usd || 0, 2) },
-      { label: '采购现金流支出', val: formatMoney(fin.procurement_cash_usd || 0, 2) },
-      { label: 'AI 内容制作投入', val: formatMoney(fin.ai_cost_usd || 0, 2) },
+      { label: '经营净利润', val: formatMoney(fin.operating_net_profit_usd || 0, 2) },
+      { label: '采购现金支出', val: formatMoney(fin.procurement_cash_usd || 0, 2) },
+      { label: 'AI 制作投入', val: formatMoney(fin.ai_cost_usd || 0, 2) },
     ];
     const entries = (fin.entries || []).filter(e => erpFinFilter === 'all' || e.category === erpFinFilter);
     const finTabs = [
       ['all', '全部'],
       ['revenue', '销售收入'],
-      ['cogs', 'COGS 结转'],
+      ['cogs', '已售成本'],
       ['shipping', '物流'],
       ['payment_fee', '收单费'],
-      ['procurement', '采购现金流'],
+      ['procurement', '采购支出'],
     ];
 
     stage.innerHTML = `
@@ -2739,29 +2801,27 @@ function renderErpPage() {
       </div>
       <div class="pnl-formula-bar tabular">
         <div>
-          <strong>P&amp;L 口径：</strong>
           收入 <strong>${formatMoney(fin.revenue_usd || 0, 2)}</strong>
-          − 已售 COGS <strong>${formatMoney(fin.cogs_usd || 0, 2)}</strong>
+          − 已售成本 <strong>${formatMoney(fin.cogs_usd || 0, 2)}</strong>
           − 物流 <strong>${formatMoney(fin.shipping_usd || 0, 2)}</strong>
           − 收单费 <strong>${formatMoney(fin.payment_fee_usd || 0, 2)}</strong>
           − AI 费 <strong>${formatMoney(fin.ai_cost_usd || 0, 2)}</strong>
           = 经营净利 <strong style="color:${Number(fin.operating_net_profit_usd || 0) >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${formatMoney(fin.operating_net_profit_usd || 0, 2)}</strong>
         </div>
-        <span class="pnl-note">备货采购支出仅计入现金流，待售出时按 COGS 结转损益</span>
       </div>
       <div class="card">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <h2>业财自动记账流水</h2>
+            <h2>财务流水</h2>
             <div class="seg-mini">
               ${finTabs.map(([id, lbl]) => `<button type="button" class="seg-mini-btn ${erpFinFilter === id ? 'active' : ''}" onclick="setErpFinFilter('${id}')">${lbl}</button>`).join('')}
             </div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" onclick="exportErpFinanceCsv()">导出 CSV 对账单</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="exportErpFinanceCsv()">导出对账单</button>
         </div>
         <div class="table-wrap">
           <table class="table">
-            <thead><tr><th>流水号</th><th>记账时间</th><th>科目</th><th>业务单据</th><th>收支金额</th><th>备注说明</th></tr></thead>
+            <thead><tr><th>流水号</th><th>记账时间</th><th>科目</th><th>业务单据</th><th>收支金额</th><th>备注</th></tr></thead>
             <tbody>
               ${entries.map(e => `
                 <tr>
@@ -2772,7 +2832,7 @@ function renderErpPage() {
                   <td class="tabular" style="font-weight:700;color:${e.direction === 'in' ? 'var(--accent-green)' : 'var(--text)'};">${e.direction === 'in' ? '+' : '-'}${formatMoney(e.amount_usd || 0, 2)}</td>
                   <td style="color:var(--text-secondary);">${escapeHtml(e.memo)}</td>
                 </tr>
-              `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无财务流水记录</td></tr>'}
+              `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无流水记录</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -2781,30 +2841,29 @@ function renderErpPage() {
     return;
   }
 
-  // HR 组织与人效提成 Tab
   const totalComm = empList.reduce((s, e) => s + Number(e.estimated_commission_usd || 0), 0);
   stage.innerHTML = `
     <div class="card hr-add-bar">
-      <strong style="font-size:12.5px;">新增团队成员</strong>
-      <input id="hrNewName" class="input" style="width:140px;" type="text" placeholder="姓名（如：赵敏）" />
+      <strong style="font-size:12.5px;">新增成员</strong>
+      <input id="hrNewName" class="input" style="width:140px;" type="text" placeholder="姓名" />
       <input id="hrNewDept" class="input" style="width:130px;" type="text" value="运营部" placeholder="部门" />
       <select id="hrNewRole" class="select" style="width:130px;">
-        <option value="ops" selected>运营 (ops)</option>
+        <option value="ops" selected>运营</option>
         <option value="supply_chain">供应链</option>
         <option value="finance">财务</option>
       </select>
-      <input id="hrNewPct" class="input tabular" style="width:110px;" type="number" step="0.5" min="0" max="50" value="6" title="提成比例 (%)" />
-      <button type="button" class="btn btn-primary btn-sm" onclick="createErpEmployee()">新增成员</button>
-      <span class="tabular" style="margin-left:auto;font-size:12px;color:var(--text-secondary);">团队累计预估提成：<strong style="color:var(--accent-green);">${formatMoney(totalComm, 2)}</strong></span>
+      <input id="hrNewPct" class="input tabular" style="width:110px;" type="number" step="0.5" min="0" max="50" value="6" title="提成比例" />
+      <button type="button" class="btn btn-primary btn-sm" onclick="createErpEmployee()">添加</button>
+      <span class="tabular" style="margin-left:auto;font-size:12px;color:var(--text-secondary);">团队累计提成：<strong style="color:var(--accent-green);">${formatMoney(totalComm, 2)}</strong></span>
     </div>
     <div class="card">
       <div class="card-head">
-        <h2>组织架构与自动化绩效核算</h2>
+        <h2>团队绩效</h2>
         <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${empList.length} 人</span>
       </div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>成员</th><th>RBAC 权限</th><th>负责 SKU</th><th>出单数</th><th>贡献营收</th><th>贡献净利</th><th>预估提成</th></tr></thead>
+          <thead><tr><th>成员</th><th>角色权限</th><th>负责 SKU</th><th>出单数</th><th>贡献营收</th><th>贡献净利</th><th>预估提成</th></tr></thead>
           <tbody>
             ${empList.map(e => `
               <tr>
@@ -2838,14 +2897,14 @@ function renderSystemPage(animate = false) {
     { name: '大脑模型', ok: st.llm.ready, val: st.llm.model, icon: ICON_CPU },
     { name: '生图模型', ok: st.image.ready, val: st.image.model, icon: ICON_IMAGE },
     { name: '视频模型', ok: st.video.ready, val: st.video.model, icon: ICON_VIDEO },
-    { name: '自研商城', ok: true, val: '/store（本地 SQLite 实时闭环）', icon: ICON_STORE },
-    { name: '工作流引擎', ok: true, val: `${wf.engine || 'Langflow DAG'} · ${wf.source_label || '画布拓扑'}（${wf.node_count || 0} 节点）`, icon: ICON_CPU },
+    { name: '自研商城', ok: true, val: '本地商城（运行中）', icon: ICON_STORE },
+    { name: '工作流引擎', ok: true, val: `流程引擎（${wf.node_count || 0} 节点）`, icon: ICON_CPU },
   ];
   const liveCount = items.filter(x => x.ok).length;
   const heroEl = document.getElementById('sysHero');
   if (heroEl) {
     const offline = !!st.offline_demo;
-    const modeTxt = offline ? '离线演示降级（不改 .env）' : (st.mock_mode ? '强制模拟' : '按模块自动感知');
+    const modeTxt = offline ? '离线演示' : (st.mock_mode ? '模拟运行' : '自动连接');
     heroEl.innerHTML = `
       <div class="card sys-hero spot-card${animate ? ' stagger-in' : ''}" style="--i:0;">
         <div class="sys-hero-left">
@@ -2855,7 +2914,7 @@ function renderSystemPage(animate = false) {
         </div>
         <div class="sys-hero-actions">
           <button id="offlineDemoToggle" type="button" class="btn ${offline ? 'btn-shopify' : 'btn-secondary'} btn-sm" onclick="toggleOfflineDemo(${!offline})">
-            ${offline ? '已开启离线演示 · 点击恢复' : '开启线下无网演示模式'}
+            ${offline ? '恢复在线模式' : '开启离线演示'}
           </button>
         </div>
       </div>
@@ -2912,7 +2971,7 @@ function renderStoreMemoryPanel() {
         </div>
       </div>
     `).join('')
-    : `<div style="font-size:12px;color:var(--text-muted);padding:6px 2px;">暂无店群记忆规则，可手动添加置顶约束或一键从历史商品中提炼。</div>`;
+    : `<div style="font-size:12px;color:var(--text-muted);padding:6px 2px;">暂无规则</div>`;
 
   wrap.innerHTML = `
     <div class="card mem-card">
@@ -2939,7 +2998,7 @@ function renderStoreMemoryPanel() {
           <option value="copy">文案风格</option>
           <option value="video">视频运镜</option>
         </select>
-        <input id="memRuleInput" type="text" class="mem-input" maxlength="120" placeholder="输入跨商品通用偏好（例如：所有主图禁用暖黄滤镜、短视频保持稳推镜头）" onkeydown="if(event.key==='Enter'){event.preventDefault();addStoreMemoryRule();}" />
+        <input id="memRuleInput" type="text" class="mem-input" maxlength="120" placeholder="输入通用规则" onkeydown="if(event.key==='Enter'){event.preventDefault();addStoreMemoryRule();}" />
         <button type="button" class="btn btn-primary btn-sm" onclick="addStoreMemoryRule()">添加并置顶</button>
       </div>
       <div class="mem-rule-list">${rulesHtml}</div>
@@ -3191,7 +3250,7 @@ async function localizeProduct(pid) {
     saveDraftsToSession();
     localizingPid = null;
     await loadAll();
-    showToast('已生成德语 (DE) 与日语 (JA) 文案', 'ok');
+    showToast('已生成德语与日语文案', 'ok');
   } catch (err) {
     localizingPid = null;
     await loadAll();
@@ -3207,7 +3266,7 @@ async function toggleOfflineDemo(enabled) {
       body: JSON.stringify({ enabled }),
     });
     await loadAll();
-    showToast(enabled ? '已切换为线下离线演示模式' : '已恢复环境实时配置', 'ok');
+    showToast(enabled ? '已开启离线演示' : '已恢复在线模式', 'ok');
   } catch (err) {
     showToast(err.message, 'err');
   }

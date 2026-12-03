@@ -2156,3 +2156,26 @@ html[data-theme="dark"] .badge-neutral { background: rgba(255, 255, 255, 0.08); 
   gap: 10px;
   flex-wrap: wrap;
 }
+.niche-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.niche-pill {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.niche-pill:hover {
+  background: var(--surface-elev);
+  color: var(--text);
+  border-color: var(--border-strong);
+}

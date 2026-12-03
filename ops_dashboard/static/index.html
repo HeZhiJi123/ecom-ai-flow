@@ -31,40 +31,40 @@
       </div>
       <div class="rework-modal-body">
         <div class="field">
-          <label for="reworkFeedbackInput">修改意见（支持文字描述、粘贴效果图，或图文结合）</label>
-          <textarea id="reworkFeedbackInput" class="prompt-textarea" rows="3" placeholder="例如：把卖点里的夸张词去掉；或直接 Ctrl+V 粘贴一张期望构图/风格参考图，不填字也能以图生图" oninput="autoGrow(this, 82, 180)"></textarea>
+          <label for="reworkFeedbackInput">修改意见</label>
+          <textarea id="reworkFeedbackInput" class="prompt-textarea" rows="3" placeholder="输入修改意见" oninput="autoGrow(this, 82, 180)"></textarea>
         </div>
         <div class="field">
           <div class="field-head">
-            <label>参考效果图（可选 · 以图生图）</label>
-            <button type="button" id="reworkRefClearBtn" class="link-btn" style="display:none;" onclick="clearReworkRef()">移除参考图</button>
+            <label>参考图</label>
+            <button type="button" id="reworkRefClearBtn" class="link-btn" style="display:none;" onclick="clearReworkRef()">移除</button>
           </div>
           <div id="reworkDropzone" class="ref-dropzone" onclick="document.getElementById('reworkRefFile').click()" ondragover="event.preventDefault(); this.classList.add('dragover')" ondragleave="this.classList.remove('dragover')" ondrop="onRefDrop(event, 'rework')">
             <input id="reworkRefFile" type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="onRefFileChange(this, 'rework')" />
             <div id="reworkRefEmpty" class="ref-drop-empty">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
-              <span>点击选择图片、拖拽到此处，或直接 Ctrl + V 粘贴参考效果图</span>
+              <span>上传或粘贴参考图</span>
             </div>
             <div id="reworkRefPreview" class="ref-preview-row" style="display:none;" onclick="event.stopPropagation()">
-              <img id="reworkRefImg" src="" alt="参考图预览" />
+              <img id="reworkRefImg" src="" alt="参考图" />
               <div class="ref-preview-meta">
-                <strong id="reworkRefStatus">已上传参考效果图</strong>
+                <strong id="reworkRefStatus">已上传参考图</strong>
                 <span id="reworkRefDim" class="tabular"></span>
               </div>
             </div>
           </div>
         </div>
         <div class="field">
-          <label>重跑范围（默认不勾选，由 AI 大脑自动识别需返工环节）</label>
+          <label>重跑范围</label>
           <div class="rework-targets-row">
-            <label class="rework-chk"><input type="checkbox" name="reworkTarget" value="copy" /><span>重写文案与多语</span></label>
+            <label class="rework-chk"><input type="checkbox" name="reworkTarget" value="copy" /><span>重写文案</span></label>
             <label class="rework-chk"><input type="checkbox" name="reworkTarget" value="image" /><span>重绘主图</span></label>
             <label class="rework-chk"><input type="checkbox" name="reworkTarget" value="video" /><span>重拍视频</span></label>
           </div>
         </div>
         <div class="rework-modal-foot">
           <button type="button" class="btn btn-ghost btn-sm" onclick="closeReworkModal()">取消</button>
-          <button type="button" id="reworkSubmitBtn" class="btn btn-primary btn-sm" onclick="submitRework()">确认打回并定向返工</button>
+          <button type="button" id="reworkSubmitBtn" class="btn btn-primary btn-sm" onclick="submitRework()">确认打回</button>
         </div>
       </div>
     </div>
@@ -86,7 +86,7 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
       </svg>
-      <input id="globalSearch" class="search-input" type="text" placeholder="搜索商品标题或编号..." oninput="onSearchInput(this.value)" onkeydown="onSearchKey(event)" />
+      <input id="globalSearch" class="search-input" type="text" placeholder="搜索商品名称或编号" oninput="onSearchInput(this.value)" onkeydown="onSearchKey(event)" />
       <span class="kbd-hint tabular">/</span>
     </div>
 
@@ -104,9 +104,9 @@
           <div class="job-pop-list" id="jobPopList"></div>
         </div>
       </div>
-      <div class="currency-toggle" id="currencyToggle" title="切换展示币种">
-        <button class="curr-btn active" data-curr="CNY" onclick="setCurrency('CNY')">CNY ¥</button>
-        <button class="curr-btn" data-curr="USD" onclick="setCurrency('USD')">USD $</button>
+      <div class="currency-toggle" id="currencyToggle" title="切换币种">
+        <button class="curr-btn active" data-curr="CNY" onclick="setCurrency('CNY')">人民币 ¥</button>
+        <button class="curr-btn" data-curr="USD" onclick="setCurrency('USD')">美元 $</button>
       </div>
       <div id="topStorePill" class="top-pill" title="独立站连接状态">
         <span class="dot dot-mock"></span>
@@ -227,13 +227,13 @@
         </div>
       </section>
 
-      <!-- 页面 2：新建（AI 全自动实时可视化开跑 + 人工建品双模式） -->
+      <!-- 页面 2：新建商品 -->
       <section id="page-create" class="page-view">
         <header class="page-header create-header">
           <h1>新建商品</h1>
           <div class="seg-tabs">
-            <button type="button" id="createTabAutopilot" class="seg-tab active" onclick="setCreateMode('autopilot')">AI 全自动开跑</button>
-            <button type="button" id="createTabManual" class="seg-tab" onclick="setCreateMode('manual')">人工建品 / 竞品链接</button>
+            <button type="button" id="createTabAutopilot" class="seg-tab active" onclick="setCreateMode('autopilot')">AI 自动选品</button>
+            <button type="button" id="createTabManual" class="seg-tab" onclick="setCreateMode('manual')">指定商品建档</button>
           </div>
         </header>
         <div class="page-scroll">
@@ -241,11 +241,11 @@
             <div class="card card-pad spot-card">
               <div class="autopilot-toolbar">
                 <div class="field">
-                  <label for="autoNicheInput">选品赛道方向（留空则全网挖掘蓝海高毛利品）</label>
-                  <input id="autoNicheInput" class="input" type="text" placeholder="例如：欧美桌面氛围好物、户外露营器具，或留空自动发掘" />
+                  <label for="autoNicheInput">选品方向</label>
+                  <input id="autoNicheInput" class="input" type="text" placeholder="输入品类或留空" />
                 </div>
                 <div class="field">
-                  <label for="autoCountSelect">跑品数量</label>
+                  <label for="autoCountSelect">选品数量</label>
                   <select id="autoCountSelect" class="select">
                     <option value="1" selected>1 款</option>
                     <option value="2">2 款</option>
@@ -253,19 +253,26 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label for="autoVideoPolicy">视频规格策略</label>
+                  <label for="autoVideoPolicy">商品视频</label>
                   <select id="autoVideoPolicy" class="select">
-                    <option value="auto" selected>大脑自动 ROI 决策</option>
-                    <option value="768P">指定 768P（¥0.09）</option>
-                    <option value="2K">指定 2K（¥0.22）</option>
-                    <option value="skip">跳过生成视频</option>
+                    <option value="auto" selected>智能选择</option>
+                    <option value="768P">标清 ¥0.09</option>
+                    <option value="2K">超清 ¥0.22</option>
+                    <option value="skip">不生成</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="autoBudgetInput">单品视频上限 (¥)</label>
+                  <label for="autoBudgetInput">视频预算（¥）</label>
                   <input id="autoBudgetInput" class="input tabular" type="number" step="0.05" min="0" value="0.50" />
                 </div>
-                <button type="button" id="autopilotRunBtn" class="btn btn-primary" style="height:36px;padding:0 16px;" onclick="startAutopilot()">启动 AI 全自动流水线</button>
+                <button type="button" id="autopilotRunBtn" class="btn btn-primary" style="height:36px;padding:0 16px;" onclick="startAutopilot()">开始自动选品</button>
+              </div>
+              <div class="niche-pills" id="quickNichePills">
+                <button type="button" class="niche-pill" onclick="pickQuickNiche('桌面氛围灯')">桌面氛围灯</button>
+                <button type="button" class="niche-pill" onclick="pickQuickNiche('户外露营')">户外露营</button>
+                <button type="button" class="niche-pill" onclick="pickQuickNiche('宠物好物')">宠物好物</button>
+                <button type="button" class="niche-pill" onclick="pickQuickNiche('家居香薰')">家居香薰</button>
+                <button type="button" class="niche-pill" onclick="pickQuickNiche('咖啡器具')">咖啡器具</button>
               </div>
             </div>
             <div id="autopilotStage" class="autopilot-stage"></div>
@@ -275,28 +282,28 @@
             <div class="card card-pad spot-card">
               <div class="form-stack">
                 <div class="field">
-                  <label for="sourceInput">商品名称或竞品链接</label>
-                  <input id="sourceInput" class="input" type="text" placeholder="输入商品名（如：静音宠物自动饮水机）或独立站链接" />
+                  <label for="sourceInput">商品名称或链接</label>
+                  <input id="sourceInput" class="input" type="text" placeholder="输入商品名称或链接" />
                 </div>
 
                 <div class="field">
                   <div class="field-head">
                     <label for="customImgPrompt">生图提示词</label>
                     <div style="display:inline-flex;align-items:center;gap:8px;">
-                      <button type="button" id="suggestPromptsBtn" class="link-btn" onclick="suggestCreatePrompts()">AI 自动生成图/视频词</button>
+                      <button type="button" id="suggestPromptsBtn" class="link-btn" onclick="suggestCreatePrompts()">AI 生成提示词</button>
                       <span id="createImgCharCount" class="char-count tabular">0 字</span>
                     </div>
                   </div>
-                  <textarea id="customImgPrompt" class="prompt-textarea" rows="3" placeholder="输入完整画面描述，或点右上角由大模型自动填充" oninput="autoGrow(this, 80, 220); updateCharCount('createImgCharCount', this.value)"></textarea>
+                  <textarea id="customImgPrompt" class="prompt-textarea" rows="3" placeholder="输入画面描述" oninput="autoGrow(this, 80, 220); updateCharCount('createImgCharCount', this.value)"></textarea>
                 </div>
 
                 <div class="form-row-2">
                   <div class="field">
-                    <label for="costInput">采购成本 ($ USD)</label>
+                    <label for="costInput">采购成本（美元）</label>
                     <input id="costInput" class="input tabular" type="number" step="0.5" min="0.5" value="8.5" />
                   </div>
                   <div class="field">
-                    <label for="imgCountInput">候选主图数</label>
+                    <label for="imgCountInput">主图数量</label>
                     <select id="imgCountInput" class="select">
                       <option value="1">1 张</option>
                       <option value="2" selected>2 张</option>
@@ -308,7 +315,7 @@
 
                 <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;color:var(--text-soft);">
                   <input id="genVideoCheck" type="checkbox" onchange="toggleCreateVideoBox()" />
-                  <span>同步生成短视频</span>
+                  <span>生成商品视频</span>
                 </label>
 
                 <div id="createVideoBox" class="video-opts-box" style="display:none;">
@@ -317,7 +324,7 @@
                       <label for="customVidPrompt">视频提示词</label>
                       <span id="createVidCharCount" class="char-count tabular">0 字</span>
                     </div>
-                    <textarea id="customVidPrompt" class="prompt-textarea" rows="2" placeholder="描述镜头运动与主体动态，留空按商品默认生成" oninput="autoGrow(this, 64, 180); updateCharCount('createVidCharCount', this.value)"></textarea>
+                    <textarea id="customVidPrompt" class="prompt-textarea" rows="2" placeholder="输入运镜描述" oninput="autoGrow(this, 64, 180); updateCharCount('createVidCharCount', this.value)"></textarea>
                   </div>
                   <div class="form-row-2">
                     <div class="field">
@@ -325,16 +332,16 @@
                       <select id="createVidRatio" class="select">
                         <option value="16:9" selected>16:9 横屏</option>
                         <option value="9:16">9:16 竖屏</option>
-                        <option value="1:1">1:1 方图</option>
+                        <option value="1:1">1:1 方形</option>
                         <option value="4:3">4:3</option>
                         <option value="3:4">3:4</option>
                       </select>
                     </div>
                     <div class="field">
-                      <label for="createVidSize">清晰度</label>
+                      <label for="createVidSize">视频清晰度</label>
                       <select id="createVidSize" class="select">
-                        <option value="768P" selected>768P（约 ¥0.09/条）</option>
-                        <option value="2K">2K 超清（约 ¥0.22/条）</option>
+                        <option value="768P" selected>标清 ¥0.09</option>
+                        <option value="2K">超清 ¥0.22</option>
                       </select>
                     </div>
                   </div>
@@ -351,7 +358,7 @@
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
                   <div style="display:flex;align-items:center;gap:8px;">
                     <div class="spinner" id="createSpinner"></div>
-                    <span id="runningText" style="font-weight:600;">准备中...</span>
+                    <span id="runningText" style="font-weight:600;">准备中</span>
                   </div>
                   <span id="createProgressMeta" class="tabular" style="font-size:12px;color:var(--text-secondary);">0% · 0s</span>
                 </div>
@@ -361,15 +368,15 @@
 
             <div class="card card-pad spot-card">
               <div class="discover-head">
-                <div style="font-size:13px;font-weight:700;color:var(--text);">AI 自动选品发掘</div>
-                <button type="button" id="discoverBtn" class="btn btn-primary btn-sm" onclick="discoverProducts()">AI 自动选品</button>
+                <div style="font-size:13px;font-weight:700;color:var(--text);">选品推荐</div>
+                <button type="button" id="discoverBtn" class="btn btn-primary btn-sm" onclick="discoverProducts()">换一批</button>
               </div>
               <div style="margin-bottom:10px;">
                 <select id="discoverNiche" class="select" style="height:30px;font-size:12px;">
-                  <option value="">全类目蓝海高毛利爆品</option>
-                  <option value="欧美居家氛围美学与桌面好物">欧美居家氛围美学</option>
-                  <option value="户外精致露营与咖啡器具">户外精致露营装备</option>
-                  <option value="智能极简宠物居家用品">智能极简宠物用品</option>
+                  <option value="">全类目</option>
+                  <option value="欧美居家氛围美学与桌面好物">居家美学</option>
+                  <option value="户外精致露营与咖啡器具">户外露营</option>
+                  <option value="智能极简宠物居家用品">宠物好物</option>
                 </select>
               </div>
               <div id="discoverList" class="chip-list"></div>
@@ -392,7 +399,7 @@
       <!-- 页面 4：订单与 ROI -->
       <section id="page-orders" class="page-view">
         <header class="page-header">
-          <h1>自研商城订单与 ROI</h1>
+          <h1>订单与 ROI</h1>
         </header>
         <div class="page-scroll">
           <div id="ordersKpiStrip" class="kpi-strip kpi-strip-4"></div>
@@ -406,10 +413,10 @@
         </div>
       </section>
 
-      <!-- 页面 5：ERP 业财一体中枢 -->
+      <!-- 页面 5：ERP 管理 -->
       <section id="page-erp" class="page-view">
         <header class="page-header erp-header">
-          <h1>ERP 业财一体中枢</h1>
+          <h1>ERP 管理</h1>
           <div id="erpHeaderControls" class="erp-header-controls"></div>
         </header>
         <div class="page-scroll">
