@@ -1,9 +1,16 @@
 const THEME_STORAGE_KEY = 'ecom_theme_v1';
 const USD_TO_CNY = 7.2;
-const VALID_PAGES = ['overview', 'create', 'review', 'system'];
+const VALID_PAGES = ['overview', 'create', 'review', 'orders', 'erp', 'system'];
 
 let allProducts = [];
+let allOrders = [];
+let erpData = null;
+let erpTab = 'supply';
+let erpRole = 'admin';
+let erpFinFilter = 'all';
 let sysStatus = null;
+let activeWorkflowMeta = null;
+let storeMemoryData = null;
 let metricsData = null;
 let currentPage = 'overview';
 let activeFilter = 'all';
@@ -14,6 +21,7 @@ let displayCurrency = 'CNY';
 let activeJobs = [];
 let createJobId = null;
 let jobPollTimer = null;
+let localizingPid = null;
 const knownFinishedJobs = new Set();
 
 let kpiRafId = null;
@@ -67,22 +75,30 @@ document.addEventListener('pointermove', e => {
 const STATUS_META = {
   sourcing_done:  { label: '待生图', cls: 'badge-pending' },
   pending_review: { label: '待审核', cls: 'badge-pending' },
+  reworking:      { label: '返工中', cls: 'badge-draft' },
   draft:          { label: '草稿',   cls: 'badge-draft' },
   published:      { label: '已上架', cls: 'badge-published' },
   rejected:       { label: '已淘汰', cls: 'badge-rejected' },
   failed:         { label: '异常',   cls: 'badge-failed' },
 };
-const PENDING_STATUSES = new Set(['pending_review', 'sourcing_done']);
+const PENDING_STATUSES = new Set(['pending_review', 'sourcing_done', 'reworking']);
 
 const STAGE_LABEL = {
+  discover: '调研',
   sourcing: '选品',
   copy: '文案',
   image: '生图',
   video: '视频',
+  localize: '多语',
+  rework: '返工',
   publish: '上架',
 };
-const STAGE_ORDER = ['sourcing', 'copy', 'image', 'video', 'publish'];
+const STAGE_ORDER = ['discover', 'sourcing', 'copy', 'image', 'video', 'localize', 'rework', 'publish'];
 let activeStageModal = null;
+let autopilotJobId = null;
+let createMode = 'autopilot';
+let activeReworkPid = null;
+let reworkRefState = { url: '', width: 0, height: 0 };
 
 function escapeHtml(str) {
   return String(str ?? '').replace(/[&<>"']/g, s => ({
@@ -257,19 +273,21 @@ function renderStageModal() {
   }).join('');
 
   document.getElementById('stageModalBody').innerHTML = `
-    <table class="table">
-      <thead>
-        <tr>
-          <th>序号</th>
-          <th>调用时间</th>
-          <th>模型</th>
-          ${group.hasTokens ? '<th>Token (输入/输出)</th>' : ''}
-          <th>耗时</th>
-          <th>费用</th>
-        </tr>
-      </thead>
-      <tbody>${rowsHtml}</tbody>
-    </table>
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>序号</th>
+            <th>调用时间</th>
+            <th>模型</th>
+            ${group.hasTokens ? '<th>Token (输入/输出)</th>' : ''}
+            <th>耗时</th>
+            <th>费用</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
   `;
 }
 
@@ -345,6 +363,7 @@ function openDescModal(pid) {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeStageModal();
+    closeReworkModal();
     closeLightbox();
     const s = document.getElementById('globalSearch');
     if (s && document.activeElement === s) s.blur();
@@ -359,6 +378,410 @@ document.addEventListener('keydown', e => {
     }
   }
 });
+
+document.addEventListener('paste', e => {
+  const items = (e.clipboardData && e.clipboardData.items) ? Array.from(e.clipboardData.items) : [];
+  const imgItem = items.find(it => it.type && it.type.startsWith('image/'));
+  if (!imgItem) return;
+  const file = imgItem.getAsFile();
+  if (!file) return;
+
+  const rwModal = document.getElementById('reworkModal');
+  if (rwModal && rwModal.classList.contains('open')) {
+    e.preventDefault();
+    uploadRefImageFile(file, 'rework', activeReworkPid || '');
+    return;
+  }
+  const ae = document.activeElement;
+  if (ae && ae.id && ae.id.startsWith('composerPrompt_')) {
+    const pid = ae.id.slice('composerPrompt_'.length);
+    if (pid) {
+      e.preventDefault();
+      uploadRefImageFile(file, 'composer', pid);
+    }
+  }
+});
+
+function onRefDrop(e, kind, pid = '') {
+  e.preventDefault();
+  const dz = e.currentTarget;
+  if (dz && dz.classList) dz.classList.remove('dragover');
+  const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+  const img = files.find(f => f.type && f.type.startsWith('image/'));
+  if (!img) return showToast('请拖入 PNG / JPG / WEBP 图片', 'err');
+  uploadRefImageFile(img, kind, pid);
+}
+
+function onRefFileChange(input, kind, pid = '') {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  uploadRefImageFile(file, kind, pid);
+  input.value = '';
+}
+
+async function uploadRefImageFile(file, kind, pid = '') {
+  const fd = new FormData();
+  fd.append('file', file);
+  if (pid) fd.append('product_id', pid);
+  try {
+    showToast('正在上传参考效果图...', 'info');
+    const res = await fetch('/api/media/upload-ref', { method: 'POST', body: fd });
+    let data = null;
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) {
+      throw new Error((data && data.detail) ? data.detail : `上传失败（${res.status}）`);
+    }
+    if (kind === 'rework') {
+      reworkRefState = { url: data.reference_image_url, width: data.width, height: data.height };
+      renderReworkRefPreview();
+    } else if (kind === 'composer' && pid) {
+      const d = getComposerDraft(pid);
+      d.refImageUrl = data.reference_image_url;
+      d.refWidth = data.width;
+      d.refHeight = data.height;
+      saveDraftsToSession();
+      const p = allProducts.find(x => x.product_id === pid);
+      if (p && currentPage === 'review') renderProductDetail(p, false);
+    }
+    showToast('参考效果图已就绪（将以图生图）', 'ok');
+  } catch (err) {
+    showToast(err.message || '参考图上传失败', 'err');
+  }
+}
+
+function renderReworkRefPreview() {
+  const emptyEl = document.getElementById('reworkRefEmpty');
+  const prevEl = document.getElementById('reworkRefPreview');
+  const imgEl = document.getElementById('reworkRefImg');
+  const dimEl = document.getElementById('reworkRefDim');
+  const clrEl = document.getElementById('reworkRefClearBtn');
+  if (!emptyEl || !prevEl) return;
+  if (reworkRefState.url) {
+    emptyEl.style.display = 'none';
+    prevEl.style.display = 'flex';
+    if (imgEl) imgEl.src = reworkRefState.url;
+    if (dimEl) dimEl.textContent = reworkRefState.width ? `${reworkRefState.width} × ${reworkRefState.height}` : '已上传';
+    if (clrEl) clrEl.style.display = 'inline-block';
+  } else {
+    emptyEl.style.display = 'flex';
+    prevEl.style.display = 'none';
+    if (imgEl) imgEl.removeAttribute('src');
+    if (clrEl) clrEl.style.display = 'none';
+  }
+}
+
+function clearReworkRef() {
+  reworkRefState = { url: '', width: 0, height: 0 };
+  renderReworkRefPreview();
+}
+
+function clearComposerRef(pid) {
+  const d = getComposerDraft(pid);
+  d.refImageUrl = '';
+  d.refWidth = 0;
+  d.refHeight = 0;
+  saveDraftsToSession();
+  const p = allProducts.find(x => x.product_id === pid);
+  if (p && currentPage === 'review') renderProductDetail(p, false);
+}
+
+function openReworkModal(pid) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  activeReworkPid = pid;
+  document.getElementById('reworkModalTitle').textContent = `打回返工 · ${p.raw_title || pid}`;
+  const ta = document.getElementById('reworkFeedbackInput');
+  if (ta) {
+    ta.value = '';
+    autoGrow(ta, 82, 180);
+  }
+  document.querySelectorAll('input[name="reworkTarget"]').forEach(chk => { chk.checked = false; });
+  clearReworkRef();
+  const btn = document.getElementById('reworkSubmitBtn');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '确认打回并定向返工';
+  }
+  document.getElementById('reworkModal').classList.add('open');
+  if (ta) ta.focus();
+}
+
+function closeReworkModal() {
+  const m = document.getElementById('reworkModal');
+  if (m) m.classList.remove('open');
+}
+
+async function submitRework() {
+  if (!activeReworkPid) return;
+  const feedback = (document.getElementById('reworkFeedbackInput')?.value || '').trim();
+  const refUrl = (reworkRefState.url || '').trim();
+  const targets = Array.from(document.querySelectorAll('input[name="reworkTarget"]:checked')).map(x => x.value);
+  if (!feedback && !refUrl) {
+    return showToast('请填写修改意见或上传一张参考效果图', 'err');
+  }
+  const btn = document.getElementById('reworkSubmitBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '提交返工中...';
+  }
+  try {
+    const job = await apiFetch(`/api/jobs/products/${activeReworkPid}/rework`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        feedback_text: feedback,
+        reference_image_url: refUrl,
+        targets: targets.length ? targets : null,
+      }),
+    });
+    activeJobs = [job, ...activeJobs.filter(x => x.job_id !== job.job_id)];
+    const prod = allProducts.find(x => x.product_id === activeReworkPid);
+    if (prod) prod.status = 'reworking';
+    closeReworkModal();
+    renderJobDock();
+    if (currentPage === 'review') renderReviewPage();
+    ensureJobPolling();
+    showToast('已派发 AI 定向返工任务', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '确认打回并定向返工';
+    }
+  }
+}
+
+function setCreateMode(mode) {
+  createMode = mode === 'manual' ? 'manual' : 'autopilot';
+  const tabAuto = document.getElementById('createTabAutopilot');
+  const tabManual = document.getElementById('createTabManual');
+  const panelAuto = document.getElementById('createAutopilotPanel');
+  const panelManual = document.getElementById('createManualPanel');
+  if (tabAuto) tabAuto.classList.toggle('active', createMode === 'autopilot');
+  if (tabManual) tabManual.classList.toggle('active', createMode === 'manual');
+  if (panelAuto) panelAuto.style.display = createMode === 'autopilot' ? 'block' : 'none';
+  if (panelManual) panelManual.style.display = createMode === 'manual' ? 'grid' : 'none';
+  if (createMode === 'autopilot') renderAutopilotStage();
+}
+
+async function startAutopilot() {
+  const niche = (document.getElementById('autoNicheInput')?.value || '').trim();
+  const count = Number(document.getElementById('autoCountSelect')?.value || 1);
+  const videoPolicy = document.getElementById('autoVideoPolicy')?.value || 'auto';
+  const budgetLimit = Number(document.getElementById('autoBudgetInput')?.value ?? 0.5);
+  const btn = document.getElementById('autopilotRunBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '正在启动...';
+  }
+  try {
+    const job = await apiFetch('/api/jobs/autopilot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        niche,
+        count,
+        image_count: 2,
+        video_policy: videoPolicy,
+        budget_limit_cny: budgetLimit,
+        auto_localize: true,
+      }),
+    });
+    autopilotJobId = job.job_id;
+    activeJobs = [job, ...activeJobs.filter(x => x.job_id !== job.job_id)];
+    renderJobDock();
+    renderAutopilotStage();
+    ensureJobPolling();
+    showToast('AI 全自动选品流水线已启动', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '启动 AI 全自动流水线';
+    }
+  }
+}
+
+function _resolveWorkflowSourceLabel(job = null) {
+  const srcMap = {
+    langflow_live_db: '7860 实时画布',
+    project_flow_json: '项目预置画布',
+    test_flow_override: '测试隔离画布',
+  };
+  if (job && job.flow_source && srcMap[job.flow_source]) {
+    return srcMap[job.flow_source];
+  }
+  return (activeWorkflowMeta && activeWorkflowMeta.source_label)
+    || (sysStatus && sysStatus.workflow && sysStatus.workflow.source_label)
+    || '项目预置画布';
+}
+
+function renderAutopilotStage() {
+  const stageEl = document.getElementById('autopilotStage');
+  if (!stageEl) return;
+  const job = activeJobs.find(j => j.job_id === autopilotJobId)
+    || activeJobs.find(j => j.job_type === 'autopilot')
+    || null;
+
+  const btn = document.getElementById('autopilotRunBtn');
+  const isBusy = !!(job && (job.status === 'queued' || job.status === 'running'));
+  if (btn) {
+    btn.disabled = isBusy;
+    btn.textContent = isBusy ? '全自动运行中...' : '启动 AI 全自动流水线';
+  }
+
+  const wfNodes = (activeWorkflowMeta && Array.isArray(activeWorkflowMeta.nodes)) ? activeWorkflowMeta.nodes : [];
+  const dynamicPreviewSteps = wfNodes.map(n => ({
+    id: n.id,
+    label: n.display_name || n.component_type || n.id,
+    status: 'pending',
+    summary: (n.description || '按当前画布拓扑待调度').slice(0, 48),
+  }));
+  const steps = (job && Array.isArray(job.steps) && job.steps.length) ? job.steps : dynamicPreviewSteps;
+  const wfSourceLabel = _resolveWorkflowSourceLabel(job);
+  const wfName = (job && job.flow_name) || (activeWorkflowMeta && activeWorkflowMeta.flow_name) || '跨境电商 AI 全链路工作流';
+  const wfNodeCnt = steps.length || (activeWorkflowMeta && activeWorkflowMeta.node_count) || 0;
+
+  const stepsHtml = steps.map((s, idx) => {
+    const cls = s.status === 'running' ? 'is-running' : s.status === 'done' ? 'is-done' : s.status === 'failed' ? 'is-failed' : '';
+    const dotHtml = s.status === 'running'
+      ? '<span class="pulse-dot" style="flex-shrink:0;"></span>'
+      : s.status === 'done'
+        ? '<span class="dot dot-ok" style="flex-shrink:0;"></span>'
+        : s.status === 'failed'
+          ? '<span class="dot dot-err" style="flex-shrink:0;"></span>'
+          : '<span class="dot dot-muted" style="flex-shrink:0;"></span>';
+    const durTxt = Number(s.duration_ms || 0) > 0 ? `${(s.duration_ms / 1000).toFixed(1)}s` : '';
+    const cleanLabel = String(s.label || '').replace(/^\d+\.\s*/, '');
+    return `
+      <div class="step-node ${cls}">
+        <div class="step-node-top">
+          <span class="step-node-idx tabular">${dotHtml}<span>${idx + 1}. ${escapeHtml(cleanLabel)}</span></span>
+          ${durTxt ? `<span class="tabular" style="font-size:11px;color:var(--text-secondary);flex-shrink:0;">${durTxt}</span>` : ''}
+        </div>
+        <div class="step-node-summary">${escapeHtml(s.summary || '按当前画布拓扑待调度')}</div>
+      </div>
+    `;
+  }).join('');
+
+  if (!job) {
+    const stepperOrEmpty = steps.length
+      ? `<div class="pipeline-stepper">${stepsHtml}</div>`
+      : `<div class="card card-pad" style="color:var(--text-secondary);font-size:12.5px;">正在读取当前 Langflow 画布拓扑...</div>`;
+    stageEl.innerHTML = `
+      <div class="wf-engine-bar">
+        <span class="wf-engine-pill">
+          <span class="dot dot-ok"></span>
+          <span>执行引擎：Langflow DAG · ${escapeHtml(wfSourceLabel)}（${wfNodeCnt} 个画布节点）</span>
+        </span>
+        <span>${escapeHtml(wfName)}</span>
+      </div>
+      ${stepperOrEmpty}
+      <div class="card card-pad" style="color:var(--text-secondary);font-size:12.5px;line-height:1.6;">
+        点击上方「启动 AI 全自动流水线」后，将直接按当前 Langflow 画布有向无环图（DAG）实时调度上方节点，完成选品、生图、视频 ROI 决策并自动送入待审核台；侧边栏可随时打开画布调整节点连线与参数。
+      </div>
+    `;
+    return;
+  }
+
+  const limitCny = Math.max(0.01, Number(job.budget_limit_cny || 0.5));
+  const spentCny = Number(job.spent_cny || 0);
+  const budgetPct = Math.min(100, Math.round((spentCny / limitCny) * 100));
+  const stateMeta = job.status === 'completed'
+    ? { cls: 'badge-published', txt: '全链路已完成' }
+    : job.status === 'failed'
+      ? { cls: 'badge-failed', txt: '执行失败' }
+      : { cls: 'badge-draft', txt: `${escapeHtml(job.stage || '执行中')} · ${job.progress}%` };
+
+  const eventsHtml = (job.events || []).slice().reverse().map(ev => {
+    const linksHtml = (ev.links || []).length ? `
+      <div class="evidence-links">
+        ${ev.links.map(lk => `<a class="evidence-link" href="${escapeHtml(lk.url)}" target="_blank" rel="noopener">${escapeHtml(lk.title || lk.url)} ↗</a>`).join('')}
+      </div>
+    ` : '';
+    const mediaHtml = (ev.media_urls || []).length ? `
+      <div class="feed-media-row">
+        ${ev.media_urls.map(u => String(u).endsWith('.mp4')
+          ? `<video src="${escapeHtml(u)}" muted playsinline preload="metadata" class="feed-media-thumb" style="cursor:pointer;" onclick="openVideoLightbox('${escapeHtml(u)}')"></video>`
+          : `<img src="${escapeHtml(u)}" class="feed-media-thumb" onclick="openLightbox('${escapeHtml(u)}')" alt="实时生成素材" />`).join('')}
+      </div>
+    ` : '';
+    return `
+      <div class="feed-item">
+        <div class="feed-item-head">
+          <span>${escapeHtml(ev.title)}</span>
+          <span class="tabular" style="font-size:11px;color:var(--text-muted);">${escapeHtml(ev.ts || '')}</span>
+        </div>
+        ${ev.detail ? `<div class="feed-item-detail">${escapeHtml(ev.detail)}</div>` : ''}
+        ${linksHtml}
+        ${mediaHtml}
+      </div>
+    `;
+  }).join('');
+
+  const pids = Array.isArray(job.product_ids) && job.product_ids.length ? job.product_ids : (job.product_id ? [job.product_id] : []);
+  const outCardsHtml = pids.map(pid => {
+    const p = allProducts.find(x => x.product_id === pid);
+    if (!p) {
+      return `
+        <div class="autopilot-prod-card">
+          <div class="autopilot-prod-top">
+            <strong class="tabular">${escapeHtml(pid)}</strong>
+            <span class="badge badge-pending">正在落盘</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);">商品文案与媒体生成中，完成后可直达验收...</div>
+        </div>
+      `;
+    }
+    const vd = p.sourcing?.video_decision;
+    const thumb = getThumbUrl(p);
+    const meta = STATUS_META[p.status] || { label: '处理中', cls: 'badge-pending' };
+    return `
+      <div class="autopilot-prod-card">
+        <div class="autopilot-prod-top">
+          <div class="prod-cell" style="min-width:0;">
+            ${renderThumb(thumb, 'thumb-40')}
+            <div style="min-width:0;">
+              <div class="prod-name">${escapeHtml(p.raw_title)}</div>
+              <div class="prod-id tabular">${p.sourcing?.score ?? 0} 分 · 毛利 ${p.sourcing?.estimated_margin_pct ?? 0}%</div>
+            </div>
+          </div>
+          <span class="badge ${meta.cls}"><span class="badge-dot"></span>${meta.label}</span>
+        </div>
+        ${vd ? `<div class="autopilot-roi-note"><strong>视频 ROI 决策：</strong>${escapeHtml(vd.reason || '')}</div>` : ''}
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn btn-shopify btn-sm" onclick="goPage('review', {filter:'all', productId:'${escapeHtml(p.product_id)}'})">前往验收 →</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  stageEl.innerHTML = `
+    <div class="autopilot-summary-bar">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;">
+        <strong style="font-size:13.5px;color:var(--text);">${escapeHtml(job.title || '全自动选品流水线')}</strong>
+        <span class="badge ${stateMeta.cls}">${isBusy ? '<span class="pulse-dot"></span>' : '<span class="badge-dot"></span>'}${stateMeta.txt}</span>
+        <span class="badge badge-neutral" style="cursor:default;">Langflow DAG · ${escapeHtml(wfSourceLabel)}（${wfNodeCnt} 节点）</span>
+        <span class="tabular" style="font-size:12px;color:var(--text-secondary);">已耗时 ${job.elapsed_sec}s</span>
+      </div>
+      <div class="autopilot-budget-meter tabular">
+        <span style="font-size:11.5px;color:var(--text-secondary);">费用 ¥${spentCny.toFixed(3)} / 上限 ¥${Number(job.budget_limit_cny || 0.5).toFixed(2)}</span>
+        <div class="autopilot-budget-track"><div class="autopilot-budget-fill" style="width:${budgetPct}%;"></div></div>
+      </div>
+    </div>
+    <div class="pipeline-stepper">${stepsHtml}</div>
+    <div class="autopilot-split">
+      <div class="card card-pad">
+        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">实时调研证据与执行日志</div>
+        <div class="evidence-feed">${eventsHtml || '<div style="font-size:12px;color:var(--text-muted);">等待事件写入...</div>'}</div>
+      </div>
+      <div class="card card-pad">
+        <div style="font-size:12.5px;font-weight:700;color:var(--text);margin-bottom:8px;">本轮产出品 (${pids.length})</div>
+        <div class="autopilot-output-list">${outCardsHtml || '<div style="font-size:12px;color:var(--text-muted);">选品建档中...</div>'}</div>
+      </div>
+    </div>
+  `;
+}
 
 function getThumbUrl(p) {
   const adopted = (p.generated_assets || []).find(a => a.asset_type === 'image' && a.adopted);
@@ -383,6 +806,8 @@ function setCurrency(curr) {
   });
   renderOverviewPage(true);
   if (currentPage === 'review') renderReviewPage();
+  if (currentPage === 'orders') renderOrdersPage();
+  if (currentPage === 'erp') renderErpPage();
   if (activeStageModal) renderStageModal();
 }
 
@@ -407,13 +832,183 @@ function showToast(msg, type = 'info') {
   setTimeout(() => el.remove(), 3600);
 }
 
+function resetLightboxVideo() {
+  const vid = document.getElementById('lightboxVideo');
+  if (!vid) return;
+  vid.pause();
+  vid.removeAttribute('src');
+  vid.load();
+  vid.style.display = 'none';
+}
+
 function openLightbox(src) {
-  document.getElementById('lightboxImg').src = src;
+  resetLightboxVideo();
+  const img = document.getElementById('lightboxImg');
+  if (img) {
+    img.src = src;
+    img.style.display = 'block';
+  }
+  document.getElementById('lightbox').classList.add('open');
+}
+
+function openVideoLightbox(src) {
+  const img = document.getElementById('lightboxImg');
+  if (img) {
+    img.style.display = 'none';
+    img.removeAttribute('src');
+  }
+  const vid = document.getElementById('lightboxVideo');
+  if (vid) {
+    vid.src = src;
+    vid.style.display = 'block';
+    try {
+      vid.currentTime = 0;
+    } catch (_) {}
+    const playPromise = vid.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {});
+    }
+  }
   document.getElementById('lightbox').classList.add('open');
 }
 
 function closeLightbox() {
   document.getElementById('lightbox').classList.remove('open');
+  resetLightboxVideo();
+}
+
+let discoverItems = [
+  {
+    title: '极简实木磁吸悬浮月光台灯',
+    estimated_cost_usd: 11.5,
+    suggested_price_usd: 49.99,
+    score: 93,
+    trend_reason: '强视觉磁悬浮差异化，欧美家居送礼溢价充足',
+    image_prompt: 'Editorial luxury product photography of a minimalist walnut wood base magnetic levitating glowing moon lamp floating above a matte travertine bedside table in a sunlit Nordic bedroom, warm ambient glow, 8k, no text',
+    video_prompt: 'Slow cinematic macro push-in toward a walnut levitating moon lamp spinning gently in mid-air above a stone side table with warm ambient halo, 5-second luxury product commercial, no text',
+  },
+  {
+    title: '便携黄铜复古手压意式咖啡机',
+    estimated_cost_usd: 12.0,
+    suggested_price_usd: 54.99,
+    score: 91,
+    trend_reason: '露营+居家双场景，金属机械美学极易出爆款视频',
+    image_prompt: 'High-end commercial product photography of a matte black and brushed brass manual lever espresso maker pulling rich golden crema into a double-wall glass cup on a sunlit oak counter, rising steam, 8k, no text',
+    video_prompt: 'Smooth cinematic close-up orbit around a matte black and brushed brass manual espresso maker as rich golden crema pours steadily with gentle steam in warm morning sunlight, no text',
+  },
+  {
+    title: '黑胡桃木三合一磁吸桌面充电座',
+    estimated_cost_usd: 9.5,
+    suggested_price_usd: 42.99,
+    score: 89,
+    trend_reason: '欧美桌搭刚需轻小件，高颜值易品牌化',
+    image_prompt: 'Minimalist Scandinavian desk setup product photography featuring a sculptural dark walnut wood and brushed aluminum 3-in-1 magnetic wireless charging stand on a warm felt desk mat, soft window light, 8k, no text',
+    video_prompt: 'Slow gliding cinematic tracking shot across a dark walnut and anodized aluminum magnetic charging stand with soft window light sweeping across chamfered edges, calm modern workspace, no text',
+  },
+];
+
+function renderDiscoverList() {
+  const wrap = document.getElementById('discoverList');
+  if (!wrap) return;
+  wrap.innerHTML = discoverItems.map((it, idx) => `
+    <button type="button" class="discover-card" onclick="applyDiscoveryItem(${idx})">
+      <div class="discover-top">
+        <span>${escapeHtml(it.title)}</span>
+        <span class="badge badge-published tabular">${Number(it.score || 88)} 分</span>
+      </div>
+      <div class="discover-meta tabular">
+        <span>采购 $${Number(it.estimated_cost_usd || 9).toFixed(1)} → 建议 $${Number(it.suggested_price_usd || 39).toFixed(2)}</span>
+        <span style="color:var(--accent-green);font-weight:600;">填入词 →</span>
+      </div>
+      <div class="discover-reason">${escapeHtml(it.trend_reason || '')}</div>
+    </button>
+  `).join('');
+}
+
+function applyDiscoveryItem(idx) {
+  const it = discoverItems[idx];
+  if (!it) return;
+  const srcEl = document.getElementById('sourceInput');
+  const costEl = document.getElementById('costInput');
+  const imgEl = document.getElementById('customImgPrompt');
+  const vidEl = document.getElementById('customVidPrompt');
+  const chkEl = document.getElementById('genVideoCheck');
+
+  if (srcEl) srcEl.value = it.title || '';
+  if (costEl) costEl.value = it.estimated_cost_usd || 9.0;
+  if (imgEl && it.image_prompt) {
+    imgEl.value = it.image_prompt;
+    autoGrow(imgEl, 80, 220);
+    updateCharCount('createImgCharCount', imgEl.value);
+  }
+  if (vidEl && it.video_prompt) {
+    if (chkEl && !chkEl.checked) {
+      chkEl.checked = true;
+      toggleCreateVideoBox();
+    }
+    vidEl.value = it.video_prompt;
+    autoGrow(vidEl, 64, 180);
+    updateCharCount('createVidCharCount', vidEl.value);
+  }
+  showToast(`已填入「${it.title}」与图/视频导演词`, 'ok');
+}
+
+async function discoverProducts() {
+  const btn = document.getElementById('discoverBtn');
+  const niche = document.getElementById('discoverNiche')?.value || '';
+  if (btn) { btn.disabled = true; btn.textContent = '发掘中...'; }
+  try {
+    const res = await apiFetch('/api/sourcing/discover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ niche, count: 3 }),
+    });
+    if (res && Array.isArray(res.items) && res.items.length) {
+      discoverItems = res.items;
+      renderDiscoverList();
+      showToast('AI 已发掘 3 个蓝海高毛利选品', 'ok');
+    }
+  } catch (err) {
+    showToast(err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 自动选品'; }
+  }
+}
+
+async function suggestCreatePrompts() {
+  const src = (document.getElementById('sourceInput')?.value || '').trim();
+  if (!src) return showToast('请先输入商品名称或链接', 'err');
+  const btn = document.getElementById('suggestPromptsBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '生成中...'; }
+  try {
+    const res = await apiFetch('/api/sourcing/suggest-prompts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_input: src }),
+    });
+    const imgEl = document.getElementById('customImgPrompt');
+    const vidEl = document.getElementById('customVidPrompt');
+    const chkEl = document.getElementById('genVideoCheck');
+    if (imgEl && res.image_prompt) {
+      imgEl.value = res.image_prompt;
+      autoGrow(imgEl, 80, 220);
+      updateCharCount('createImgCharCount', imgEl.value);
+    }
+    if (vidEl && res.video_prompt) {
+      if (chkEl && !chkEl.checked) {
+        chkEl.checked = true;
+        toggleCreateVideoBox();
+      }
+      vidEl.value = res.video_prompt;
+      autoGrow(vidEl, 64, 180);
+      updateCharCount('createVidCharCount', vidEl.value);
+    }
+    showToast('已由大模型填充英文生图与视频导演词', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 自动生成图/视频词'; }
+  }
 }
 
 function fillExample(text, cost) {
@@ -447,8 +1042,8 @@ function toggleCreateVideoBox() {
 function goPage(page, opts = {}) {
   if (!VALID_PAGES.includes(page)) page = 'overview';
   currentPage = page;
-  if (location.hash !== '#' + page) {
-    history.replaceState(null, '', '#' + page);
+  if (location.search || location.hash !== '#' + page) {
+    history.replaceState(null, '', '/#' + page);
   }
   if (opts.filter) activeFilter = opts.filter;
   if (opts.productId) selectedProductId = opts.productId;
@@ -462,12 +1057,19 @@ function goPage(page, opts = {}) {
   });
 
   if (page === 'overview') renderOverviewPage(true);
+  else if (page === 'create') renderAutopilotStage();
+  else if (page === 'orders') renderOrdersPage();
+  else if (page === 'erp') renderErpPage();
   else if (page === 'system') renderSystemPage(true);
   else if (page === 'review') renderReviewPage();
 }
 
 async function apiFetch(url, options = {}) {
-  const res = await fetch(url, options);
+  const headers = { ...(options.headers || {}) };
+  if (String(url).startsWith('/api/erp/')) {
+    headers['X-ERP-Role'] = erpRole;
+  }
+  const res = await fetch(url, { ...options, headers });
   let data = null;
   try { data = await res.json(); } catch (_) {}
   if (!res.ok) {
@@ -494,17 +1096,41 @@ function getFilteredProducts() {
 function renderPendingBadge() {
   const count = allProducts.filter(p => PENDING_STATUSES.has(p.status)).length;
   const el = document.getElementById('pendingBadge');
-  el.textContent = count > 99 ? '99+' : String(count);
-  el.classList.toggle('show', count > 0);
+  if (el) {
+    el.textContent = count > 99 ? '99+' : String(count);
+    el.classList.toggle('show', count > 0);
+  }
+}
+
+function renderOrdersBadge() {
+  const count = allOrders.length;
+  const el = document.getElementById('ordersBadge');
+  if (el) {
+    el.textContent = count > 99 ? '99+' : String(count);
+    el.classList.toggle('show', count > 0);
+  }
+}
+
+function renderErpBadge() {
+  const count = erpData ? Number(erpData.pending_po_count || 0) : 0;
+  const el = document.getElementById('erpBadge');
+  if (el) {
+    el.textContent = count > 99 ? '99+' : String(count);
+    el.classList.toggle('show', count > 0);
+  }
 }
 
 function renderTopStorePill() {
   if (!sysStatus) return;
-  const ok = sysStatus.shopify && sysStatus.shopify.ready;
+  const offline = !!sysStatus.offline_demo;
   const el = document.getElementById('topStorePill');
-  el.innerHTML = `<span class="dot ${ok ? 'dot-ok' : 'dot-mock'}"></span><span>${ok ? 'Shopify 已连' : '模拟店铺'}</span>`;
+  if (el) {
+    el.innerHTML = `<span class="dot ${offline ? 'dot-mock' : 'dot-ok'}"></span><span>${offline ? '自研商城 · 离线演示' : '自研商城已就绪'}</span>`;
+  }
   const lfLink = document.getElementById('langflowLink');
   if (lfLink && sysStatus.langflow_url) lfLink.href = sysStatus.langflow_url;
+  const storeLink = document.getElementById('selfStoreLink');
+  if (storeLink && sysStatus.self_store_url) storeLink.href = sysStatus.self_store_url;
 }
 
 function animateKpiNumbers() {
@@ -561,35 +1187,37 @@ function renderOverviewPage(animate = false) {
     return;
   }
   wrap.innerHTML = `
-    <table class="table">
-      <thead><tr><th>商品</th><th>评分</th><th>采购 / 建议价</th><th>毛利</th><th>单品成本</th><th>状态</th></tr></thead>
-      <tbody>
-        ${recent.map(p => {
-          const meta = STATUS_META[p.status] || { label: '处理中', cls: 'badge-pending' };
-          const thumb = getThumbUrl(p);
-          const costP = formatMoney(p.sourcing?.estimated_cost_usd || 0, 1);
-          const sellP = formatMoney(p.sourcing?.suggested_price_usd || 0, 1);
-          return `
-            <tr onclick="goPage('review', {filter:'all', productId:'${p.product_id}'})">
-              <td>
-                <div class="prod-cell">
-                  ${renderThumb(thumb, 'thumb-40')}
-                  <div style="min-width:0;">
-                    <div class="prod-name">${escapeHtml(p.raw_title)}</div>
-                    <div class="prod-id tabular">${escapeHtml(p.product_id)}</div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead><tr><th>商品</th><th>评分</th><th>采购 / 建议价</th><th>毛利</th><th>单品成本</th><th>状态</th></tr></thead>
+        <tbody>
+          ${recent.map(p => {
+            const meta = STATUS_META[p.status] || { label: '处理中', cls: 'badge-pending' };
+            const thumb = getThumbUrl(p);
+            const costP = formatMoney(p.sourcing?.estimated_cost_usd || 0, 1);
+            const sellP = formatMoney(p.sourcing?.suggested_price_usd || 0, 1);
+            return `
+              <tr onclick="goPage('review', {filter:'all', productId:'${p.product_id}'})">
+                <td>
+                  <div class="prod-cell">
+                    ${renderThumb(thumb, 'thumb-40')}
+                    <div style="min-width:0;">
+                      <div class="prod-name" title="${escapeHtml(p.raw_title)}">${escapeHtml(p.raw_title)}</div>
+                      <div class="prod-id tabular">${escapeHtml(p.product_id)}</div>
+                    </div>
                   </div>
-                </div>
-              </td>
-              <td class="tabular">${p.sourcing?.score ?? 0} 分</td>
-              <td class="tabular">${costP} / <strong>${sellP}</strong></td>
-              <td class="tabular" style="color:var(--accent-green);font-weight:600;">${p.sourcing?.estimated_margin_pct ?? 0}%</td>
-              <td class="tabular">${formatMoney(p.total_cost_usd, 2)}</td>
-              <td><span class="badge ${meta.cls}"><span class="badge-dot"></span>${meta.label}</span></td>
-            </tr>
-          `;
-        }).join('')}
-      </tbody>
-    </table>
+                </td>
+                <td class="tabular">${p.sourcing?.score ?? 0} 分</td>
+                <td class="tabular">${costP} / <strong>${sellP}</strong></td>
+                <td class="tabular" style="color:var(--accent-green);font-weight:600;">${p.sourcing?.estimated_margin_pct ?? 0}%</td>
+                <td class="tabular">${formatMoney(p.total_cost_usd, 2)}</td>
+                <td><span class="badge ${meta.cls}"><span class="badge-dot"></span>${meta.label}</span></td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
   `;
 }
 
@@ -656,10 +1284,12 @@ function renderReviewPage() {
 function captureFocusState() {
   const ae = document.activeElement;
   if (!ae || !ae.id) return null;
-  if (!ae.id.startsWith('composerPrompt_') && !ae.id.startsWith('title_')) return null;
+  const keepPrefixes = ['composerPrompt_', 'title_', 'bulletsEdit_', 'priceInput_'];
+  if (!keepPrefixes.some(pre => ae.id.startsWith(pre))) return null;
+  const keepVal = !ae.id.startsWith('composerPrompt_');
   return {
     id: ae.id,
-    val: ae.id.startsWith('title_') ? ae.value : undefined,
+    val: keepVal ? ae.value : undefined,
     start: typeof ae.selectionStart === 'number' ? ae.selectionStart : null,
     end: typeof ae.selectionEnd === 'number' ? ae.selectionEnd : null,
     scrollTop: ae.scrollTop || 0,
@@ -670,11 +1300,11 @@ function restoreFocusState(snap) {
   if (!snap) return;
   const el = document.getElementById(snap.id);
   if (!el) return;
-  if (snap.val !== undefined && snap.id.startsWith('title_')) {
+  if (snap.val !== undefined) {
     el.value = snap.val;
   }
   el.focus({ preventScroll: true });
-  if (el.tagName === 'TEXTAREA') autoGrow(el, 82, 220);
+  if (el.id.startsWith('composerPrompt_') && el.tagName === 'TEXTAREA') autoGrow(el, 82, 220);
   if (snap.start !== null && snap.end !== null && typeof el.setSelectionRange === 'function') {
     try { el.setSelectionRange(snap.start, snap.end); } catch (_) {}
   }
@@ -710,13 +1340,67 @@ function getComposerDraft(pid) {
       imagePrompt: '',
       imageMode: 'direct',
       imageCount: 1,
+      refImageUrl: '',
+      refWidth: 0,
+      refHeight: 0,
       videoPrompt: '',
-      videoRatio: '16:9',
+      videoRatio: 'adaptive',
       videoSize: '768P',
+      videoSourceAssetId: '',
+      videoUseFirstFrame: true,
       inspectorTab: 'listing',
+      previewLocale: 'en',
+      editingBullets: false,
+      bulletsText: '',
+      pricingDraft: null,
     };
   }
-  return composerDrafts[pid];
+  const d = composerDrafts[pid];
+  if (d.videoUseFirstFrame === undefined) d.videoUseFirstFrame = true;
+  if (d.videoSourceAssetId === undefined) d.videoSourceAssetId = '';
+  if (!d.videoRatio) d.videoRatio = 'adaptive';
+  return d;
+}
+
+function getSelectedVideoAnchor(p, d) {
+  if (!p || !d || d.videoUseFirstFrame === false) return null;
+  const imgAssets = (p.generated_assets || []).filter(a => a.asset_type === 'image' && a.preview_url);
+  if (!imgAssets.length) return null;
+  if (d.videoSourceAssetId) {
+    const matched = imgAssets.find(a => a.asset_id === d.videoSourceAssetId);
+    if (matched) return matched;
+  }
+  return imgAssets.find(a => a.adopted) || imgAssets[0];
+}
+
+function selectVideoSourceAsset(pid, assetId, useFirstFrame = true) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const d = getComposerDraft(pid);
+  d.videoUseFirstFrame = !!useFirstFrame;
+  d.videoSourceAssetId = useFirstFrame ? String(assetId || '') : '';
+  saveDraftsToSession();
+  renderProductDetail(p, false);
+}
+
+function animateFromImage(pid, assetId) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const d = getComposerDraft(pid);
+  d.tab = 'video';
+  d.videoUseFirstFrame = true;
+  d.videoSourceAssetId = String(assetId || '');
+  if (!d.videoRatio) d.videoRatio = 'adaptive';
+  if (!String(d.videoPrompt || '').trim()) {
+    d.videoPrompt = p.sourcing?.video_prompt
+      || `Smooth cinematic camera push-in around ${p.raw_title || 'the product'}, gentle natural lighting reflection, 5s commercial showcase, no text, no distortion`;
+  }
+  saveDraftsToSession();
+  renderProductDetail(p, false);
+  focusComposerPrompt(pid);
+  const imgs = (p.generated_assets || []).filter(a => a.asset_type === 'image');
+  const idx = imgs.findIndex(a => a.asset_id === assetId);
+  showToast(idx >= 0 ? `已锁定图 #${idx + 1} 为视频首帧（图生视频）` : '已锁定该图作为视频首帧', 'ok');
 }
 
 function focusComposerPrompt(pid) {
@@ -744,10 +1428,117 @@ function setInspectorTab(pid, tab) {
   const p = allProducts.find(x => x.product_id === pid);
   if (!p) return;
   const d = getComposerDraft(pid);
-  d.inspectorTab = tab === 'obs' ? 'obs' : 'listing';
+  d.inspectorTab = ['listing', 'pricing', 'obs'].includes(tab) ? tab : 'listing';
   saveDraftsToSession();
   document.getElementById('detailPane').dataset.resetRight = '1';
   renderProductDetail(p, false);
+}
+
+function setPreviewLocale(pid, loc) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const d = getComposerDraft(pid);
+  d.previewLocale = ['en', 'de', 'ja'].includes(loc) ? loc : 'en';
+  saveDraftsToSession();
+  renderProductDetail(p, false);
+}
+
+function toggleBulletsEdit(pid, forceState) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const d = getComposerDraft(pid);
+  const next = typeof forceState === 'boolean' ? forceState : !d.editingBullets;
+  d.editingBullets = next;
+  if (next) {
+    d.bulletsText = (p.listing?.bullet_points || []).join('\n');
+  }
+  saveDraftsToSession();
+  renderProductDetail(p, false);
+}
+
+function onBulletsDraftInput(pid, val) {
+  const d = getComposerDraft(pid);
+  d.bulletsText = val;
+  saveDraftsToSession();
+}
+
+function getEffectivePricingDraft(p) {
+  const d = getComposerDraft(p.product_id);
+  const base = p.pricing || {};
+  const fallbackPrice = Number(p.effective_selling_price_usd || p.sourcing?.suggested_price_usd || 29.99);
+  if (!d.pricingDraft) {
+    d.pricingDraft = {
+      selling_price_usd: Number(base.selling_price_usd) > 0 ? Number(base.selling_price_usd) : fallbackPrice,
+      shipping_cost_usd: base.shipping_cost_usd !== undefined ? Number(base.shipping_cost_usd) : 4.5,
+      payment_fee_pct: base.payment_fee_pct !== undefined ? Number(base.payment_fee_pct) : 2.9,
+      payment_fixed_usd: base.payment_fixed_usd !== undefined ? Number(base.payment_fixed_usd) : 0.3,
+      ad_spend_pct: base.ad_spend_pct !== undefined ? Number(base.ad_spend_pct) : 20.0,
+      platform_fee_pct: base.platform_fee_pct !== undefined ? Number(base.platform_fee_pct) : 0.0,
+    };
+  }
+  return d.pricingDraft;
+}
+
+function calcProfitLocal(pricing, sourcingCostUsd) {
+  const selling = Math.max(0, Number(pricing.selling_price_usd || 0));
+  const sourcing = Math.max(0, Number(sourcingCostUsd || 0));
+  const shipping = Math.max(0, Number(pricing.shipping_cost_usd || 0));
+  const payPct = Math.max(0, Number(pricing.payment_fee_pct || 0));
+  const payFix = Math.max(0, Number(pricing.payment_fixed_usd || 0));
+  const adPct = Math.max(0, Number(pricing.ad_spend_pct || 0));
+  const platPct = Math.max(0, Number(pricing.platform_fee_pct || 0));
+
+  const payFee = selling > 0 ? Number((selling * payPct / 100 + payFix).toFixed(2)) : 0;
+  const platFee = selling > 0 ? Number((selling * platPct / 100).toFixed(2)) : 0;
+  const adSpend = selling > 0 ? Number((selling * adPct / 100).toFixed(2)) : 0;
+  const totalCost = Number((sourcing + shipping + payFee + platFee + adSpend).toFixed(2));
+  const netProfit = Number((selling - totalCost).toFixed(2));
+  const netMarginPct = selling > 0 ? Number(((netProfit / selling) * 100).toFixed(1)) : 0;
+  const preAdProfit = Number((selling - sourcing - shipping - payFee - platFee).toFixed(2));
+  const breakevenRoas = (preAdProfit > 0 && selling > 0) ? Number((selling / preAdProfit).toFixed(2)) : 0;
+  return { selling, sourcing, shipping, payFee, platFee, adSpend, totalCost, netProfit, netMarginPct, breakevenRoas };
+}
+
+function renderProfitPreviewHtml(p, pricing) {
+  const pm = calcProfitLocal(pricing, p.sourcing?.estimated_cost_usd || 0);
+  const netColor = pm.netProfit >= 0 ? 'var(--accent-green)' : 'var(--danger)';
+  const roasText = pm.breakevenRoas > 0 ? `${pm.breakevenRoas.toFixed(2)}x` : '亏损';
+  return `
+    <div class="profit-kpis">
+      <div class="profit-kpi">
+        <div class="profit-kpi-lbl">单件净利润</div>
+        <div class="profit-kpi-val tabular" style="color:${netColor};">${formatMoney(pm.netProfit, 2)}</div>
+      </div>
+      <div class="profit-kpi">
+        <div class="profit-kpi-lbl">净利率</div>
+        <div class="profit-kpi-val tabular" style="color:${netColor};">${pm.netMarginPct}%</div>
+      </div>
+      <div class="profit-kpi">
+        <div class="profit-kpi-lbl">保本 ROAS</div>
+        <div class="profit-kpi-val tabular">${roasText}</div>
+      </div>
+    </div>
+    <div class="profit-breakdown tabular">
+      <div class="profit-line"><span>参考采购成本</span><span>-${formatMoney(pm.sourcing, 2)}</span></div>
+      <div class="profit-line"><span>物流配送成本</span><span>-${formatMoney(pm.shipping, 2)}</span></div>
+      <div class="profit-line"><span>收单手续费</span><span>-${formatMoney(pm.payFee, 2)}</span></div>
+      <div class="profit-line"><span>广告投放预算</span><span>-${formatMoney(pm.adSpend, 2)}</span></div>
+      <div class="profit-line" style="padding-top:5px;border-top:1px dashed var(--border);font-weight:600;color:var(--text);">
+        <span>实得净利 / 前台售价</span>
+        <span>${formatMoney(pm.netProfit, 2)} / ${formatMoney(pm.selling, 2)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function onPricingInput(pid, field, rawVal) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const pricing = getEffectivePricingDraft(p);
+  pricing[field] = Number(rawVal || 0);
+  saveDraftsToSession();
+  const box = document.getElementById('profitPreview_' + pid);
+  if (box) box.innerHTML = renderProfitPreviewHtml(p, pricing);
 }
 
 function setImageMode(pid, mode) {
@@ -801,7 +1592,7 @@ function fillDefaultPrompt(pid) {
   if (!p) return;
   const d = getComposerDraft(pid);
   const val = d.tab === 'video'
-    ? `商业产品展示：${p.raw_title || ''}，镜头缓慢推近环绕，柔和影棚布光，细节质感清晰`
+    ? (p.sourcing?.video_prompt || `Smooth cinematic commercial product showcase of ${p.raw_title || ''}, slow camera orbit, soft studio lighting, no text`)
     : (p.sourcing?.image_prompt || p.raw_title || '');
   setComposerPromptValue(pid, val);
 }
@@ -849,28 +1640,64 @@ function renderProductDetail(p, animateGallery = false) {
     ? `<div class="asset-thumb-box"><img src="${escapeHtml(p.original_images[0])}" class="asset-thumb" onclick="openLightbox('${escapeHtml(p.original_images[0])}')" alt="原图" /></div>`
     : `<div class="asset-empty">无原图</div>`;
 
+  const imgIdxMap = {};
+  let imgSeq = 0;
+  (p.generated_assets || []).forEach(a => {
+    if (a.asset_type === 'image') {
+      imgSeq += 1;
+      imgIdxMap[a.asset_id] = imgSeq;
+    }
+  });
+
   const assetsHtml = (p.generated_assets || []).map((a, idx) => {
     const isVideo = a.asset_type === 'video';
+    const rawPreviewUrl = String(a.preview_url || '');
+    const isI2v = isVideo && (a.generation_mode === 'i2v_first_frame' || !!a.source_asset_id);
+    const srcNum = a.source_asset_id ? imgIdxMap[a.source_asset_id] : 0;
+    const vidOriginTag = isVideo
+      ? `<span class="vframe-tag ${isI2v ? 'is-i2v' : ''}">${isI2v ? (srcNum ? `图生·图#${srcNum}` : '图生首帧') : '文生'}</span>`
+      : '';
+    const imgModeLabel = !isVideo
+      ? (a.generation_mode === 't2i_anchor'
+        ? '母版'
+        : (a.generation_mode === 'img2img_series'
+          ? '同款'
+          : (a.generation_mode === 'img2img_ref'
+            ? '参图'
+            : (a.generation_mode === 't2i_rework' ? '重绘' : ''))))
+      : '';
+    const imgOriginTag = imgModeLabel
+      ? `<span class="vframe-tag ${a.generation_mode === 'img2img_series' || a.generation_mode === 'img2img_ref' ? 'is-i2v' : ''}">${imgModeLabel}</span>`
+      : '';
     return `
       <div class="asset-card spot-card ${a.adopted ? 'adopted' : ''}${animateGallery ? ' stagger-in' : ''}" style="--i:${idx + 1};">
         <div class="asset-tag">
-          <span>${isVideo ? '视频' : `图 #${idx + 1}`}</span>
-          <span style="display:inline-flex;align-items:center;gap:5px;">
+          <span>${isVideo ? '视频' : `图 #${imgIdxMap[a.asset_id] || idx + 1}`}</span>
+          <span style="display:inline-flex;align-items:center;gap:4px;">
             ${Number(a.duration_ms || 0) > 0 ? `<span class="asset-dur tabular">${formatDuration(a.duration_ms)}</span>` : ''}
             <span>${a.adopted ? '已选' : '未选'}</span>
           </span>
         </div>
         ${isVideo
-          ? `<video src="${escapeHtml(a.preview_url)}" controls class="asset-video"></video>`
-          : `<div class="asset-thumb-box"><img src="${escapeHtml(a.preview_url)}" class="asset-thumb" onclick="openLightbox('${escapeHtml(a.preview_url)}')" alt="生成图" /></div>`}
+          ? `<div class="asset-video-box" onclick="openVideoLightbox('${escapeHtml(rawPreviewUrl)}')" title="点击大屏播放视频">
+              ${vidOriginTag}
+              <video src="${escapeHtml(rawPreviewUrl)}" muted playsinline preload="auto" class="asset-video"></video>
+              <div class="video-play-overlay">
+                <span class="video-play-btn" aria-label="播放视频">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+                </span>
+              </div>
+            </div>`
+          : `<div class="asset-thumb-box">${imgOriginTag}<img src="${escapeHtml(rawPreviewUrl)}" class="asset-thumb" onclick="openLightbox('${escapeHtml(rawPreviewUrl)}')" alt="生成图" /></div>`}
         <div class="asset-foot">
           <label class="adopt-label" style="margin-top:0;">
             <input type="checkbox" ${a.adopted ? 'checked' : ''} onchange="toggleAdopt('${p.product_id}', '${a.asset_id}', this.checked)" />
             <span>采纳</span>
           </label>
-          ${a.prompt_used
-            ? `<button type="button" class="link-btn" title="${escapeHtml(a.prompt_used)}" onclick="reuseAssetPrompt('${p.product_id}', '${a.asset_id}')">复用词</button>`
-            : ''}
+          <span style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0;">
+            ${!isVideo ? `<button type="button" class="link-btn" style="padding:2px 4px;" title="以这张主图为首帧生成商品一致短视频" onclick="animateFromImage('${p.product_id}', '${a.asset_id}')">生视频</button>` : ''}
+            ${a.prompt_used ? `<button type="button" class="link-btn" style="padding:2px 4px;" title="${escapeHtml(a.prompt_used)}" onclick="reuseAssetPrompt('${p.product_id}', '${a.asset_id}')">复用词</button>` : ''}
+          </span>
         </div>
       </div>
     `;
@@ -880,8 +1707,35 @@ function renderProductDetail(p, animateGallery = false) {
   const isVidTab = d.tab === 'video';
   const promptVal = isVidTab ? (d.videoPrompt || '') : (d.imagePrompt || '');
   const curBusy = isVidTab ? hasRunningVideo : hasRunningRedraw;
+  const imgListForVideo = (p.generated_assets || []).filter(a => a.asset_type === 'image' && a.preview_url);
+  const videoAnchor = getSelectedVideoAnchor(p, d);
+  const videoFrameSelectorHtml = isVidTab ? (
+    imgListForVideo.length ? `
+      <div class="vframe-bar">
+        <span class="vframe-lbl ${videoAnchor ? 'is-locked' : ''}">
+          ${videoAnchor ? `锁定首帧 · 图 #${imgIdxMap[videoAnchor.asset_id]}` : '纯文生模式（不绑定主图）'}
+        </span>
+        <div class="vframe-list">
+          ${imgListForVideo.map(img => {
+            const isSel = !!(videoAnchor && videoAnchor.asset_id === img.asset_id);
+            return `
+              <button type="button" class="vframe-chip ${isSel ? 'active' : ''}" title="点击以图 #${imgIdxMap[img.asset_id]} 为视频首帧（图生视频）" onclick="selectVideoSourceAsset('${p.product_id}', '${img.asset_id}', true)">
+                <img src="${escapeHtml(img.preview_url)}" alt="图 #${imgIdxMap[img.asset_id]}" />
+                <span>图 #${imgIdxMap[img.asset_id]}</span>
+              </button>
+            `;
+          }).join('')}
+          <button type="button" class="vframe-chip vframe-chip-text ${!d.videoUseFirstFrame ? 'active' : ''}" title="仅根据文字提示词自由生成（不参考主图）" onclick="selectVideoSourceAsset('${p.product_id}', '', false)">纯文生</button>
+        </div>
+      </div>
+    ` : `
+      <div class="vframe-bar">
+        <span class="vframe-lbl">暂无候选主图，将使用纯文生模式</span>
+      </div>
+    `
+  ) : '';
   const placeholderTxt = isVidTab
-    ? '输入视频镜头运动与画面描述，留空按商品默认生成（Ctrl+Enter 生成）'
+    ? (videoAnchor ? `已锁定图 #${imgIdxMap[videoAnchor.asset_id]} 为首帧：输入运镜与光影动态描述（Ctrl+Enter 生成）` : '纯文生模式：输入完整画面与镜头运动描述（Ctrl+Enter 生成）')
     : '输入生图完整提示词，支持长段多行粘贴自适应显示（Ctrl+Enter 生成）';
 
   const aggGroups = aggregateStageCosts(p.costs || []);
@@ -926,14 +1780,56 @@ function renderProductDetail(p, animateGallery = false) {
   const prevLeftTop = prevSame ? ((pane.querySelector('.wb-left') || {}).scrollTop || 0) : 0;
   const prevRightTop = (prevSame && !resetRight) ? ((pane.querySelector('.inspector-body') || {}).scrollTop || 0) : 0;
 
-  const inspectorTab = d.inspectorTab === 'obs' ? 'obs' : 'listing';
-  const storeLinkHtml = (p.status === 'published' && p.shopify_admin_url)
-    ? `<a href="${escapeHtml(p.shopify_admin_url)}" target="_blank" style="color:var(--accent-green);font-weight:600;">后台 ↗</a><a href="${escapeHtml(p.shopify_storefront_url)}" target="_blank" style="color:var(--accent-green);font-weight:600;margin-left:8px;">前台 ↗</a>`
+  const inspectorTab = ['listing', 'pricing', 'obs'].includes(d.inspectorTab) ? d.inspectorTab : 'listing';
+  const compStatus = p.sourcing?.compliance_status || 'green';
+  const compHits = p.sourcing?.compliance_hits || [];
+  const compReason = p.sourcing?.compliance_reason || '未发现明显侵权或违禁词风险';
+  const compCls = compStatus === 'red' ? 'is-red' : compStatus === 'yellow' ? 'is-yellow' : 'is-green';
+  const compLabel = compStatus === 'red' ? '高危合规拦截（禁止上架）' : compStatus === 'yellow' ? '合规复核提示' : '合规通过 · 可上架自研商城';
+  const compHitsHtml = compHits.length
+    ? `<div class="hit-chip-list">${compHits.map(h => `<span class="hit-chip">${escapeHtml(h)}</span>`).join('')}</div>`
+    : '';
+
+  const locMap = p.localized_listings || {};
+  const previewLocale = ['en', 'de', 'ja'].includes(d.previewLocale) ? d.previewLocale : 'en';
+  const hasDe = !!locMap.de;
+  const hasJa = !!locMap.ja;
+  const curLocCopy = previewLocale !== 'en' ? locMap[previewLocale] : null;
+  const isLocalizing = localizingPid === p.product_id;
+
+  const storeUrl = p.shopify_storefront_url || `/store/products/${p.product_id}`;
+  const storeLinkHtml = (p.status === 'published')
+    ? `<a href="${escapeHtml(storeUrl)}" target="_blank" style="color:var(--accent-green);font-weight:600;">${p.publish_channel === 'shopify' ? 'Shopify 前台 ↗' : '自研商城前台 ↗'}</a>`
     : ((p.status === 'draft' && p.shopify_admin_url)
-      ? `<a href="${escapeHtml(p.shopify_admin_url)}" target="_blank" style="color:var(--accent-blue);font-weight:600;">后台草稿 ↗</a>`
+      ? `<span style="color:var(--accent-blue);font-weight:600;">已存草稿</span>`
       : '<span style="color:var(--text-muted);">未上架</span>');
 
-  const listingBodyHtml = `
+  const locBullets = curLocCopy ? (curLocCopy.bullet_points || []) : [];
+  const locBulletsHtml = locBullets.map((b, i) => `
+    <li class="bullet-item">
+      <span class="bullet-idx tabular">${i + 1}</span>
+      <span>${escapeHtml(b)}</span>
+    </li>
+  `).join('');
+
+  const listingContentHtml = curLocCopy ? `
+    <div>
+      <div class="sub-lbl"><span>${previewLocale === 'de' ? '德语标题 (DE)' : '日语标题 (JA)'}</span><button type="button" class="link-btn" onclick="setPreviewLocale('${p.product_id}', 'en')">切回英文编辑</button></div>
+      <div style="font-size:13px;font-weight:600;color:var(--text);padding:8px 10px;border-radius:8px;background:var(--surface-sub);border:1px solid var(--border);">${escapeHtml(curLocCopy.title || '')}</div>
+    </div>
+    <div>
+      <div class="sub-lbl"><span>本地化五点卖点</span><span class="tabular">${locBullets.length} 条</span></div>
+      <ul class="bullet-list">${locBulletsHtml}</ul>
+    </div>
+    <div>
+      <div class="sub-lbl"><span>本地化详情摘要</span></div>
+      <div class="desc-preview">${escapeHtml(htmlToPlainText(curLocCopy.description_html || ''))}</div>
+    </div>
+  ` : (previewLocale !== 'en' ? `
+    <div style="padding:14px;border-radius:9px;border:1px dashed var(--border-strong);text-align:center;color:var(--text-secondary);font-size:12px;">
+      暂无该语种本地化文案，请点击上方「生成德语 / 日语」按钮一键生成。
+    </div>
+  ` : `
     <div>
       <div class="sub-lbl"><span>前台英文标题</span></div>
       <div class="inline-row" style="margin-top:0;">
@@ -946,19 +1842,227 @@ function renderProductDetail(p, animateGallery = false) {
       ${cnPointsHtml ? `<ul class="cn-points">${cnPointsHtml}</ul>` : '<div style="font-size:12px;color:var(--text-muted);">暂无中文卖点</div>'}
     </div>
     <div>
-      <div class="sub-lbl"><span>英文五点卖点</span><span class="tabular">${bulletItems.length} 条</span></div>
-      ${bulletsHtml ? `<ul class="bullet-list">${bulletsHtml}</ul>` : '<div style="font-size:12px;color:var(--text-muted);">暂无英文卖点</div>'}
+      <div class="sub-lbl">
+        <span>英文五点卖点</span>
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <span class="tabular">${bulletItems.length} 条</span>
+          <button type="button" class="link-btn" onclick="toggleBulletsEdit('${p.product_id}')">${d.editingBullets ? '取消编辑' : '编辑卖点'}</button>
+        </span>
+      </div>
+      ${d.editingBullets ? `
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <textarea id="bulletsEdit_${p.product_id}" class="bullets-textarea" placeholder="每行一条英文卖点" oninput="onBulletsDraftInput('${p.product_id}', this.value)">${escapeHtml(d.bulletsText || '')}</textarea>
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="toggleBulletsEdit('${p.product_id}', false)">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="saveBullets('${p.product_id}')">保存并重检</button>
+          </div>
+        </div>
+      ` : (bulletsHtml ? `<ul class="bullet-list">${bulletsHtml}</ul>` : '<div style="font-size:12px;color:var(--text-muted);">暂无英文卖点</div>')}
     </div>
     ${targetAudience ? `<div><div class="sub-lbl"><span>目标客群</span></div><div style="font-size:12.5px;color:var(--text-soft);line-height:1.5;">${escapeHtml(targetAudience)}</div></div>` : ''}
     ${seoTagsHtml ? `<div><div class="sub-lbl"><span>SEO 标签</span></div><div class="tag-list">${seoTagsHtml}</div></div>` : ''}
     ${descPlain ? `<div><div class="sub-lbl"><span>详情正文</span><button type="button" class="link-btn" onclick="openDescModal('${p.product_id}')">完整详情</button></div><div class="desc-preview">${escapeHtml(descPlain)}</div></div>` : ''}
+  `);
+
+  const listingBodyHtml = `
+    <div class="compliance-box ${compCls}">
+      <div class="compliance-head">
+        <span style="display:inline-flex;align-items:center;gap:6px;"><span class="dot ${compDot}"></span>${compLabel}</span>
+        ${compHits.length ? `<span class="tabular" style="color:var(--danger);">命中 ${compHits.length} 项</span>` : ''}
+      </div>
+      <div class="compliance-reason">${escapeHtml(compReason)}</div>
+      ${compHitsHtml}
+    </div>
+    <div class="locale-box">
+      <div class="locale-row">
+        <div class="locale-pills">
+          <button type="button" class="locale-pill ${previewLocale === 'en' ? 'active' : 'ready'}" onclick="setPreviewLocale('${p.product_id}', 'en')">EN 英文</button>
+          <button type="button" class="locale-pill ${previewLocale === 'de' ? 'active' : (hasDe ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'de')">DE ${hasDe ? '✓' : '待生成'}</button>
+          <button type="button" class="locale-pill ${previewLocale === 'ja' ? 'active' : (hasJa ? 'ready' : '')}" onclick="setPreviewLocale('${p.product_id}', 'ja')">JA ${hasJa ? '✓' : '待生成'}</button>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" ${isLocalizing ? 'disabled' : ''} onclick="localizeProduct('${p.product_id}')">${isLocalizing ? '生成中...' : '生成德语 / 日语'}</button>
+      </div>
+    </div>
+    ${listingContentHtml}
   `;
+
+  const pricingDraft = getEffectivePricingDraft(p);
+  const pricingBodyHtml = `
+    <div class="pricing-grid">
+      <div class="pricing-field">
+        <label for="priceInput_sell_${p.product_id}">自研商城售价 ($ USD)</label>
+        <input id="priceInput_sell_${p.product_id}" class="input tabular" type="number" step="0.5" min="1" value="${pricingDraft.selling_price_usd}" oninput="onPricingInput('${p.product_id}', 'selling_price_usd', this.value)" />
+      </div>
+      <div class="pricing-field">
+        <label for="priceInput_ship_${p.product_id}">头程物流运费 ($ USD)</label>
+        <input id="priceInput_ship_${p.product_id}" class="input tabular" type="number" step="0.5" min="0" value="${pricingDraft.shipping_cost_usd}" oninput="onPricingInput('${p.product_id}', 'shipping_cost_usd', this.value)" />
+      </div>
+      <div class="pricing-field">
+        <label for="priceInput_pay_${p.product_id}">收单手续费率 (%)</label>
+        <input id="priceInput_pay_${p.product_id}" class="input tabular" type="number" step="0.1" min="0" value="${pricingDraft.payment_fee_pct}" oninput="onPricingInput('${p.product_id}', 'payment_fee_pct', this.value)" />
+      </div>
+      <div class="pricing-field">
+        <label for="priceInput_ad_${p.product_id}">预设广告占比 (%)</label>
+        <input id="priceInput_ad_${p.product_id}" class="input tabular" type="number" step="1" min="0" max="80" value="${pricingDraft.ad_spend_pct}" oninput="onPricingInput('${p.product_id}', 'ad_spend_pct', this.value)" />
+      </div>
+    </div>
+    <div id="profitPreview_${p.product_id}" class="profit-card">${renderProfitPreviewHtml(p, pricingDraft)}</div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button type="button" class="btn btn-primary btn-sm" onclick="savePricing('${p.product_id}')">保存定价并同步前台</button>
+    </div>
+  `;
+
+  const evidences = p.sourcing?.market_evidences || [];
+  const videoDec = p.sourcing?.video_decision;
+  const reworks = p.rework_history || [];
+  const researchLabel = p.sourcing?.research_mode === 'live_web'
+    ? '实时互联网检索'
+    : p.sourcing?.research_mode === 'url_scrape'
+      ? '竞品链接实时抓取'
+      : '离线缓存依据';
+
+  const wfMem = p.workflow_memory || {};
+  const vb = wfMem.visual_brief || {};
+  const briefRows = [
+    vb.product_form ? ['核心造型', vb.product_form] : null,
+    vb.materials ? ['主体材质', vb.materials] : null,
+    vb.color_palette ? ['色系光线', vb.color_palette] : null,
+    vb.scene_style ? ['场景氛围', vb.scene_style] : null,
+    vb.motion_cue ? ['动态焦点', vb.motion_cue] : null,
+  ].filter(Boolean);
+  const handoffNotes = Array.isArray(wfMem.handoff_notes) ? wfMem.handoff_notes : [];
+  const reviewConstraints = Array.isArray(wfMem.review_constraints) ? wfMem.review_constraints : [];
+  const appliedRules = Array.isArray(wfMem.applied_store_rules) ? wfMem.applied_store_rules : [];
+  const hasWfMemory = !!(
+    briefRows.length ||
+    handoffNotes.length ||
+    reviewConstraints.length ||
+    appliedRules.length ||
+    wfMem.anchor_image_asset_id
+  );
+  const handoffNodeLabel = {
+    sourcing: '选品大脑',
+    creative: '图文母版',
+    video: '短视频制作',
+    rework: '打回返工',
+    localize: '多语本地化',
+  };
+  const anchorImgNum = wfMem.anchor_image_asset_id ? imgIdxMap[wfMem.anchor_image_asset_id] : 0;
+
+  const obsExtraHtml = `
+    ${videoDec ? `
+      <div class="meta-insight-card">
+        <div class="sub-lbl" style="margin-bottom:0;">
+          <span>短视频 ROI 决策</span>
+          <span class="badge ${videoDec.action === 'generate' ? 'badge-published' : 'badge-neutral'} tabular">${videoDec.action === 'generate' ? `${escapeHtml(videoDec.size)} · ¥${Number(videoDec.estimated_cost_cny || 0).toFixed(2)}` : '已跳过'}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;">${escapeHtml(videoDec.reason || '')}</div>
+      </div>
+    ` : ''}
+    ${hasWfMemory ? `
+      <div class="meta-insight-card">
+        <div class="sub-lbl" style="margin-bottom:0;">
+          <span>工作流上下文交接链</span>
+          <span class="badge badge-neutral tabular">${anchorImgNum ? `母版 图 #${anchorImgNum}` : (wfMem.anchor_image_asset_id ? '已锁锚点' : `${handoffNotes.length} 节点`)}</span>
+        </div>
+        ${briefRows.length ? `
+          <div class="handoff-kv">
+            ${briefRows.map(([k, v]) => `<div class="handoff-kv-item"><span>${k}</span><strong>${escapeHtml(v)}</strong></div>`).join('')}
+          </div>
+        ` : ''}
+        ${appliedRules.length ? `
+          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
+            <strong style="color:var(--text);">店群记忆约束：</strong>${appliedRules.map(r => escapeHtml(r)).join('；')}
+          </div>
+        ` : ''}
+        ${reviewConstraints.length ? `
+          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
+            <strong style="color:var(--text);">累计审稿要求：</strong>${reviewConstraints.map((c, ci) => `${ci + 1}. ${escapeHtml(c)}`).join(' · ')}
+          </div>
+        ` : ''}
+        ${handoffNotes.length ? `
+          <div class="handoff-timeline">
+            ${handoffNotes.map(n => `
+              <div class="handoff-step">
+                <div class="handoff-step-head">
+                  <span>${handoffNodeLabel[n.node] || escapeHtml(n.node || '节点')}</span>
+                  <span class="tabular" style="font-weight:400;color:var(--text-muted);font-size:11px;">${escapeHtml((n.created_at || '').slice(11, 19) || n.created_at || '')}</span>
+                </div>
+                <div class="handoff-step-summary">${escapeHtml(n.summary || '')}</div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    ` : ''}
+    ${evidences.length ? `
+      <div class="meta-insight-card">
+        <div class="sub-lbl" style="margin-bottom:0;">
+          <span>市场调研依据（${researchLabel}）</span>
+          <span class="tabular">${evidences.length} 条</span>
+        </div>
+        <div class="evidence-links">
+          ${evidences.map(ev => `<a class="evidence-link" href="${escapeHtml(ev.url)}" target="_blank" rel="noopener">${escapeHtml(ev.title || ev.url)} ↗</a>`).join('')}
+        </div>
+      </div>
+    ` : ''}
+    ${reworks.length ? `
+      <div class="meta-insight-card">
+        <div class="sub-lbl" style="margin-bottom:0;">
+          <span>打回返工历史</span>
+          <span class="tabular">共 ${reworks.length} 轮</span>
+        </div>
+        ${reworks.slice().reverse().map(rw => `
+          <div class="rework-history-item">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <strong class="tabular">第 ${rw.round_no} 轮 · ${escapeHtml((rw.routed_targets || []).join(' / '))}</strong>
+              <span class="badge ${rw.status === 'completed' ? 'badge-published' : rw.status === 'failed' ? 'badge-failed' : 'badge-draft'}">${rw.status === 'completed' ? '已完成' : rw.status === 'failed' ? '失败' : '返工中'}</span>
+            </div>
+            ${rw.feedback_text ? `<div style="color:var(--text);">${escapeHtml(rw.feedback_text)}</div>` : ''}
+            ${rw.routing_reason ? `<div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(rw.routing_reason)}</div>` : ''}
+            ${rw.reference_image_url ? `
+              <div style="display:flex;align-items:center;gap:8px;margin-top:2px;">
+                <img src="${escapeHtml(rw.reference_image_url)}" style="width:42px;height:42px;border-radius:6px;object-fit:cover;cursor:zoom-in;border:1px solid var(--border);" onclick="openLightbox('${escapeHtml(rw.reference_image_url)}')" alt="打回参考图" />
+                <span style="font-size:11px;color:var(--text-secondary);">附带以图生图参考图（点击放大）</span>
+              </div>
+            ` : ''}
+          </div>
+        `).join('')}
+      </div>
+    ` : ''}
+  `;
+
   const obsBodyHtml = `
+    <div class="obs-summary-bar tabular">
+      <span>累计制作费用 <strong>${formatMoney(p.total_cost_usd, 3)}</strong></span>
+      <span>链路总耗时 <strong>${formatDuration(grandTotalMs)}</strong></span>
+    </div>
     <table class="table">
       <thead><tr><th>环节</th><th>模型</th><th>总耗时</th><th>总费用</th><th></th></tr></thead>
       <tbody>${aggRowsHtml || '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">暂无调用记录</td></tr>'}</tbody>
     </table>
+    ${obsExtraHtml}
   `;
+
+  const isReworking = p.status === 'reworking' || activeJobs.some(j => j.product_id === p.product_id && j.job_type === 'rework' && (j.status === 'queued' || j.status === 'running'));
+  const actionButtonsHtml = (p.status === 'published')
+    ? `
+      <button class="btn btn-secondary btn-sm" onclick="rejectProduct('${p.product_id}')">淘汰</button>
+      <button class="btn btn-danger-ghost btn-sm" onclick="deleteProduct('${p.product_id}')">删除</button>
+      <button class="btn btn-secondary btn-sm" onclick="unpublishProduct('${p.product_id}')">下架</button>
+      <a class="btn btn-shopify btn-sm" href="${escapeHtml(storeUrl)}" target="_blank">查看商城页 ↗</a>
+    `
+    : `
+      <button class="btn btn-secondary btn-sm" ${isReworking ? 'disabled' : ''} onclick="rejectProduct('${p.product_id}')">淘汰</button>
+      <button class="btn btn-danger-ghost btn-sm" onclick="deleteProduct('${p.product_id}')">删除</button>
+      <button type="button" class="btn btn-secondary btn-sm" ${isReworking ? 'disabled' : ''} onclick="openReworkModal('${p.product_id}')">打回返工</button>
+      <button class="btn btn-ghost btn-sm" ${isReworking ? 'disabled' : ''} title="外接推送至 Shopify" onclick="publishProduct('${p.product_id}', true, 'shopify')">推 Shopify</button>
+      <button class="btn btn-shopify-soft btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', false, 'self_hosted')">存草稿</button>
+      <button class="btn btn-shopify btn-sm" ${isReworking ? 'disabled' : ''} onclick="publishProduct('${p.product_id}', true, 'self_hosted')">上架自研商城</button>
+    `;
+
+  const effPrice = p.effective_selling_price_usd || p.sourcing?.suggested_price_usd || 0;
+  const netMarginPct = p.profit_metrics?.net_margin_pct ?? p.sourcing?.estimated_margin_pct ?? 0;
 
   pane.innerHTML = `
     <div class="detail-top">
@@ -968,28 +2072,38 @@ function renderProductDetail(p, animateGallery = false) {
           <span class="badge ${meta.cls}"><span class="badge-dot"></span>${meta.label}</span>
           <span class="badge badge-neutral tabular">${p.sourcing?.score ?? 0} 分</span>
         </div>
-        <div class="action-bar">
-          <button class="btn btn-secondary btn-sm" onclick="rejectProduct('${p.product_id}')">淘汰</button>
-          <button class="btn btn-danger-ghost btn-sm" onclick="deleteProduct('${p.product_id}')">删除</button>
-          <button class="btn btn-shopify-soft btn-sm" onclick="publishProduct('${p.product_id}', false)">存草稿</button>
-          <button class="btn btn-shopify btn-sm" onclick="publishProduct('${p.product_id}', true)">上架</button>
-        </div>
+        <div class="action-bar">${actionButtonsHtml}</div>
       </div>
       <div class="detail-meta-strip tabular">
-        <span>成本 <strong>${formatMoney(p.sourcing?.estimated_cost_usd || 0, 2)}</strong> → 售价 <strong>${formatMoney(p.sourcing?.suggested_price_usd || 0, 2)}</strong>（<strong style="color:var(--accent-green);">${p.sourcing?.estimated_margin_pct ?? 0}%</strong>）</span>
+        <span>采购 <strong>${formatMoney(p.sourcing?.estimated_cost_usd || 0, 2)}</strong> → 售价 <strong>${formatMoney(effPrice, 2)}</strong>（净利 <strong style="color:${netMarginPct >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${netMarginPct}%</strong>）</span>
         <span class="meta-sep">|</span>
-        <span title="${escapeHtml(p.sourcing?.compliance_reason || '')}" style="display:inline-flex;align-items:center;gap:5px;">
+        <span title="${escapeHtml(compReason)}" style="display:inline-flex;align-items:center;gap:5px;">
           <span class="dot ${compDot}"></span>${compText}
         </span>
         <span class="meta-sep">|</span>
         <span>${storeLinkHtml}</span>
       </div>
-      ${p.human_error_message ? `<div class="error-box" style="margin:8px 0 0;">${escapeHtml(p.human_error_message)}</div>` : ''}
+      ${(() => {
+        const activePendingVideos = (p.pending_video_tasks || []).filter(t => t.status !== 'completed' && t.status !== 'failed');
+        const hasRecoverableVideo = activePendingVideos.length > 0 || (p.human_error_message || '').includes('task_id=');
+        const syncBtnHtml = hasRecoverableVideo
+          ? `<button type="button" class="btn btn-secondary btn-sm" onclick="syncPendingVideoTasks('${p.product_id}')">同步云端视频</button>`
+          : '';
+        if (p.human_error_message) {
+          return `<div class="error-box error-box-row" style="margin:8px 0 0;"><span class="error-box-msg">${escapeHtml(p.human_error_message)}</span>${syncBtnHtml}</div>`;
+        }
+        if (activePendingVideos.length) {
+          const latest = activePendingVideos[activePendingVideos.length - 1];
+          const pctTxt = Number(latest.progress || 0) > 0 ? ` ${latest.progress}%` : '';
+          return `<div class="pending-video-box"><span class="error-box-msg">云端视频任务处理中（${escapeHtml(latest.task_id)}${pctTxt}），可零费用手动同步取回</span>${syncBtnHtml}</div>`;
+        }
+        return '';
+      })()}
     </div>
 
     <div class="workbench-split">
       <div class="wb-left">
-        <div id="composerCard_${p.product_id}" class="composer-card spot-card${(hasRunningRedraw || hasRunningVideo) ? ' is-busy' : ''}">
+        <div id="composerCard_${p.product_id}" class="composer-card spot-card${(hasRunningRedraw || hasRunningVideo || isReworking) ? ' is-busy' : ''}">
           <div class="composer-beam"></div>
           <div class="composer-head">
             <div class="seg-tabs">
@@ -1006,10 +2120,11 @@ function renderProductDetail(p, animateGallery = false) {
             id="composerPrompt_${p.product_id}"
             class="composer-textarea"
             rows="3"
-            placeholder="${placeholderTxt}"
+            placeholder="${isVidTab ? placeholderTxt : '输入生图完整提示词，支持长段粘贴或直接 Ctrl+V 贴入参考图以图生图（Ctrl+Enter 生成）'}"
             oninput="onComposerInput('${p.product_id}', this)"
             onkeydown="onComposerKey(event, '${p.product_id}')"
           >${escapeHtml(promptVal)}</textarea>
+          ${videoFrameSelectorHtml}
           <div class="composer-foot">
             <div class="composer-opts">
               ${!isVidTab ? `
@@ -1023,8 +2138,18 @@ function renderProductDetail(p, animateGallery = false) {
                   <option value="3" ${Number(d.imageCount) === 3 ? 'selected' : ''}>3 张</option>
                   <option value="4" ${Number(d.imageCount) === 4 ? 'selected' : ''}>4 张</option>
                 </select>
+                <input id="composerRefFile_${p.product_id}" type="file" accept="image/png,image/jpeg,image/webp" style="display:none;" onchange="onRefFileChange(this, 'composer', '${p.product_id}')" />
+                <button type="button" class="btn btn-ghost btn-sm" title="上传参考效果图以图生图（也支持在文本框内直接 Ctrl+V 粘贴）" onclick="document.getElementById('composerRefFile_${p.product_id}').click()">参考图</button>
+                ${d.refImageUrl ? `
+                  <span class="composer-ref-chip">
+                    <img src="${escapeHtml(d.refImageUrl)}" onclick="openLightbox('${escapeHtml(d.refImageUrl)}')" alt="参考图" />
+                    <span>参考图</span>
+                    <button type="button" class="composer-ref-clear" title="移除参考图" onclick="clearComposerRef('${p.product_id}')">×</button>
+                  </span>
+                ` : ''}
               ` : `
                 <select class="mini-select" onchange="updateComposerOpt('${p.product_id}', 'videoRatio', this.value)">
+                  <option value="adaptive" ${d.videoRatio === 'adaptive' ? 'selected' : ''}>跟随首帧</option>
                   <option value="16:9" ${d.videoRatio === '16:9' ? 'selected' : ''}>16:9 横屏</option>
                   <option value="9:16" ${d.videoRatio === '9:16' ? 'selected' : ''}>9:16 竖屏</option>
                   <option value="1:1" ${d.videoRatio === '1:1' ? 'selected' : ''}>1:1 方图</option>
@@ -1032,8 +2157,8 @@ function renderProductDetail(p, animateGallery = false) {
                   <option value="3:4" ${d.videoRatio === '3:4' ? 'selected' : ''}>3:4</option>
                 </select>
                 <select class="mini-select" onchange="updateComposerOpt('${p.product_id}', 'videoSize', this.value)">
-                  <option value="768P" ${d.videoSize === '768P' ? 'selected' : ''}>768P</option>
-                  <option value="2K" ${d.videoSize === '2K' ? 'selected' : ''}>2K</option>
+                  <option value="768P" ${d.videoSize === '768P' ? 'selected' : ''}>768P (¥0.09)</option>
+                  <option value="2K" ${d.videoSize === '2K' ? 'selected' : ''}>2K (¥0.22)</option>
                 </select>
               `}
             </div>
@@ -1065,12 +2190,12 @@ function renderProductDetail(p, animateGallery = false) {
       <div class="wb-right">
         <div class="inspector-head">
           <div class="seg-tabs">
-            <button type="button" class="seg-tab ${inspectorTab === 'listing' ? 'active' : ''}" onclick="setInspectorTab('${p.product_id}', 'listing')">文案与卖点</button>
-            <button type="button" class="seg-tab ${inspectorTab === 'obs' ? 'active' : ''}" onclick="setInspectorTab('${p.product_id}', 'obs')">执行观测 · ${formatMoney(p.total_cost_usd, 3)}</button>
+            <button type="button" class="seg-tab ${inspectorTab === 'listing' ? 'active' : ''}" onclick="setInspectorTab('${p.product_id}', 'listing')">文案与多语</button>
+            <button type="button" class="seg-tab ${inspectorTab === 'pricing' ? 'active' : ''}" onclick="setInspectorTab('${p.product_id}', 'pricing')">定价与利润</button>
+            <button type="button" class="seg-tab ${inspectorTab === 'obs' ? 'active' : ''}" onclick="setInspectorTab('${p.product_id}', 'obs')">执行观测</button>
           </div>
-          <span class="char-count tabular">${inspectorTab === 'obs' ? `总耗时 ${formatDuration(grandTotalMs)}` : `中文 ${cnPoints.length} · 英文 ${bulletItems.length}`}</span>
         </div>
-        <div class="inspector-body">${inspectorTab === 'obs' ? obsBodyHtml : listingBodyHtml}</div>
+        <div class="inspector-body">${inspectorTab === 'obs' ? obsBodyHtml : (inspectorTab === 'pricing' ? pricingBodyHtml : listingBodyHtml)}</div>
       </div>
     </div>
   `;
@@ -1215,7 +2340,15 @@ async function pollJobsOnce() {
         knownFinishedJobs.add(j.job_id);
         needReloadData = true;
         if (j.status === 'completed') {
-          const doneMsg = j.job_type === 'video' ? '视频已生成' : j.job_type === 'redraw' ? '图片已生成' : '生成完成';
+          const doneMsg = j.job_type === 'autopilot'
+            ? 'AI 全自动选品已完成，可前往验收'
+            : j.job_type === 'rework'
+              ? '定向返工已完成，商品已回到待审核'
+              : j.job_type === 'video'
+                ? '视频已生成'
+                : j.job_type === 'redraw'
+                  ? '图片已生成'
+                  : '生成完成';
           showToast(doneMsg, 'ok');
           if (j.job_id === createJobId && j.product_id) {
             createJobId = null;
@@ -1243,6 +2376,7 @@ async function pollJobsOnce() {
 
     renderJobDock();
     renderCreateJobProgress();
+    if (currentPage === 'create') renderAutopilotStage();
     if (currentPage === 'review' && selectedProductId) {
       renderGalleryGhosts(selectedProductId);
     }
@@ -1265,26 +2399,465 @@ function ensureJobPolling() {
   }
 }
 
+function renderOrdersPage() {
+  const kpiWrap = document.getElementById('ordersKpiStrip');
+  const tableWrap = document.getElementById('ordersTableWrap');
+  const cntEl = document.getElementById('ordersTableCount');
+  if (!kpiWrap || !tableWrap) return;
+
+  const m = metricsData || {};
+  const ordCnt = Number(m.orders_count ?? allOrders.length);
+  const revUsd = Number(m.total_revenue_usd ?? allOrders.reduce((s, o) => s + Number(o.total_usd || 0), 0));
+  const aiCostUsd = Number(m.total_cost_usd ?? 0);
+  const roi = aiCostUsd > 0 ? (revUsd / aiCostUsd).toFixed(1) + 'x' : '--';
+
+  kpiWrap.innerHTML = [
+    { label: '累计订单', val: `${ordCnt} 单` },
+    { label: '自研商城营收', val: formatMoney(revUsd, 2) },
+    { label: '累计 AI 制作成本', val: formatMoney(aiCostUsd, 2) },
+    { label: 'AI 投入回报 ROI', val: roi },
+  ].map((c, idx) => `
+    <div class="card kpi-cell spot-card stagger-in" style="--i:${idx};">
+      <div class="kpi-label">${c.label}</div>
+      <div class="kpi-value tabular">${c.val}</div>
+    </div>
+  `).join('');
+
+  if (cntEl) cntEl.textContent = `共 ${allOrders.length} 笔`;
+  if (!allOrders.length) {
+    tableWrap.innerHTML = `
+      <div class="empty-center" style="min-height:180px;">
+        <span>暂无独立站订单</span>
+        <a href="/store" target="_blank" class="btn btn-shopify btn-sm">前往自研商城体验下单 ↗</a>
+      </div>
+    `;
+    return;
+  }
+
+  tableWrap.innerHTML = `
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>订单</th>
+            <th>商品</th>
+            <th>客户</th>
+            <th>金额</th>
+            <th>下单时间</th>
+            <th>状态</th>
+            <th style="text-align:right;">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${allOrders.map(o => `
+            <tr onclick="openOrderModal('${escapeHtml(o.order_id)}')">
+              <td style="white-space:nowrap;">
+                <div class="tabular"><strong>${escapeHtml(o.order_id)}</strong></div>
+                <div class="prod-id tabular">${escapeHtml((o.locale || 'en').toUpperCase())} · ${escapeHtml(o.currency || 'USD')}</div>
+              </td>
+              <td>
+                <div class="prod-name" title="${escapeHtml(o.product_title)}">${escapeHtml(o.product_title)}</div>
+                <div class="prod-id tabular">${escapeHtml(o.product_id)} · ${Number(o.quantity || 1)} 件</div>
+              </td>
+              <td>
+                <div>${escapeHtml(o.customer_name)}</div>
+                <div class="cell-sub-ellipsis" title="${escapeHtml(o.shipping_country)} · ${escapeHtml(o.customer_email)}">${escapeHtml(o.shipping_country)} · ${escapeHtml(o.customer_email)}</div>
+              </td>
+              <td class="tabular" style="white-space:nowrap;"><strong>${formatMoney(o.total_usd || 0, 2)}</strong></td>
+              <td class="tabular" style="color:var(--text-secondary);white-space:nowrap;">${formatShortTime(o.created_at)}</td>
+              <td style="white-space:nowrap;"><span class="badge badge-published"><span class="badge-dot"></span>已支付</span></td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); openOrderModal('${escapeHtml(o.order_id)}')">详情</button>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function openOrderModal(orderId) {
+  const o = allOrders.find(x => x.order_id === orderId);
+  if (!o) return;
+  activeStageModal = null;
+
+  const prod = allProducts.find(x => x.product_id === o.product_id);
+  const inv = (erpData && Array.isArray(erpData.inventory))
+    ? erpData.inventory.find(x => x.product_id === o.product_id)
+    : null;
+  const emp = (inv && erpData && Array.isArray(erpData.employees))
+    ? erpData.employees.find(e => e.emp_id === inv.owner_id)
+    : null;
+  const entries = (erpData && erpData.finance && Array.isArray(erpData.finance.entries))
+    ? erpData.finance.entries.filter(e => e.ref_id === o.order_id)
+    : [];
+
+  let orderNetUsd = 0;
+  if (entries.length) {
+    const finMap = {};
+    entries.forEach(e => { finMap[e.category] = Number(e.amount_usd || 0); });
+    orderNetUsd = (finMap.revenue || Number(o.total_usd || 0))
+      - (finMap.cogs || 0)
+      - (finMap.shipping || 0)
+      - (finMap.payment_fee || 0);
+  } else {
+    const qty = Math.max(1, Number(o.quantity || 1));
+    const unitCost = Number(prod?.sourcing?.estimated_cost_usd || 8.0);
+    const ship = Number(prod?.pricing?.shipping_cost_usd ?? 4.5);
+    const payFee = Number(o.total_usd || 0) * Number(prod?.pricing?.payment_fee_pct ?? 2.9) / 100 + Number(prod?.pricing?.payment_fixed_usd ?? 0.3);
+    orderNetUsd = Number(o.total_usd || 0) - unitCost * qty - ship * qty - payFee;
+  }
+  const commPct = Number(emp?.commission_pct || 0);
+  const commUsd = Math.max(0, orderNetUsd) * commPct / 100;
+
+  document.getElementById('stageModalTitle').textContent = `订单业财详情 · ${o.order_id}`;
+  const kpiEl = document.getElementById('stageModalKpis');
+  kpiEl.style.display = 'grid';
+  kpiEl.innerHTML = `
+    <div class="modal-kpi"><div class="modal-kpi-lbl">订单实付</div><div class="modal-kpi-val tabular">${formatMoney(o.total_usd || 0, 2)}</div></div>
+    <div class="modal-kpi"><div class="modal-kpi-lbl">购买数量</div><div class="modal-kpi-val tabular">${Number(o.quantity || 1)} 件</div></div>
+    <div class="modal-kpi"><div class="modal-kpi-lbl">本单贡献净利</div><div class="modal-kpi-val tabular" style="color:${orderNetUsd >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${formatMoney(orderNetUsd, 2)}</div></div>
+    <div class="modal-kpi"><div class="modal-kpi-lbl">${emp ? escapeHtml(emp.name) + '提成' : '归属提成'}</div><div class="modal-kpi-val tabular">${formatMoney(commUsd, 2)}</div></div>
+  `;
+
+  const ledgerRows = entries.map(e => `
+    <tr>
+      <td><span class="badge ${e.direction === 'in' ? 'badge-published' : 'badge-neutral'}">${escapeHtml(e.category_label || e.category)}</span></td>
+      <td class="tabular" style="font-weight:700;color:${e.direction === 'in' ? 'var(--accent-green)' : 'var(--text)'};">${e.direction === 'in' ? '+' : '-'}${formatMoney(e.amount_usd || 0, 2)}</td>
+      <td style="color:var(--text-secondary);">${escapeHtml(e.memo)}</td>
+    </tr>
+  `).join('');
+
+  document.getElementById('stageModalBody').innerHTML = `
+    <div class="desc-modal-body" style="padding:12px 18px 14px;display:flex;flex-direction:column;gap:10px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;padding:8px 12px;border-radius:9px;background:var(--surface-sub);border:1px solid var(--border);font-size:12px;">
+        <div><span style="color:var(--text-secondary);">商品：</span><strong>${escapeHtml(o.product_title)}</strong></div>
+        <div><span style="color:var(--text-secondary);">SKU / 仓库：</span><span class="tabular">${escapeHtml(inv?.sku || o.product_id)} · ${escapeHtml(inv?.warehouse || '深圳总仓')}</span></div>
+        <div><span style="color:var(--text-secondary);">客户：</span>${escapeHtml(o.customer_name)}（${escapeHtml(o.customer_email)}）</div>
+        <div><span style="color:var(--text-secondary);">国家 / 站点：</span>${escapeHtml(o.shipping_country)} · ${escapeHtml((o.locale || 'en').toUpperCase())} / ${escapeHtml(o.currency || 'USD')}</div>
+        <div><span style="color:var(--text-secondary);">下单时间：</span><span class="tabular">${escapeHtml(o.created_at || '--')}</span></div>
+        <div><span style="color:var(--text-secondary);">归属成员：</span>${emp ? `${escapeHtml(emp.name)}（${escapeHtml(emp.department)} · ${commPct}%）` : '未分配'}</div>
+      </div>
+
+      <div>
+        <h4 style="margin:0 0 6px;">业财自动拆账分录</h4>
+        <div class="table-wrap">
+          <table class="table order-modal-table">
+            <thead><tr><th>科目</th><th>金额</th><th>说明</th></tr></thead>
+            <tbody>${ledgerRows || '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">暂无关联财务分录</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--border-subtle);">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('erp');">去 ERP 业财核对</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeStageModal(); goPage('review', {filter:'all', productId:'${escapeHtml(o.product_id)}'});">查看关联商品</button>
+        <a class="btn btn-shopify btn-sm" href="/store/products/${encodeURIComponent(o.product_id)}" target="_blank">打开商城页 ↗</a>
+      </div>
+    </div>
+  `;
+  document.getElementById('stageModal').classList.add('open');
+}
+
+function setErpTab(tab) {
+  erpTab = ['supply', 'finance', 'hr'].includes(tab) ? tab : 'supply';
+  renderErpPage();
+}
+
+function setErpRole(role) {
+  erpRole = ['admin', 'ops', 'supply_chain', 'finance'].includes(role) ? role : 'admin';
+  renderErpPage();
+  const roleNames = { admin: '管理员', ops: '运营视角', supply_chain: '供应链视角', finance: '财务视角' };
+  showToast(`已切换为「${roleNames[erpRole] || erpRole}」（接口将真校验该角色权限）`, 'info');
+}
+
+function setErpFinFilter(cat) {
+  erpFinFilter = cat || 'all';
+  renderErpPage();
+}
+
+function renderErpPage() {
+  const ctrl = document.getElementById('erpHeaderControls');
+  const stage = document.getElementById('erpStage');
+  if (!ctrl || !stage) return;
+
+  const roles = [
+    ['admin', '管理员'],
+    ['ops', '运营'],
+    ['supply_chain', '供应链'],
+    ['finance', '财务'],
+  ];
+  const tabs = [
+    ['supply', '供应链与库存'],
+    ['finance', '业财流水与 P&L'],
+    ['hr', '组织与人效'],
+  ];
+  ctrl.innerHTML = `
+    <div class="erp-role-pill">
+      <span>当前视角</span>
+      <div class="seg-mini">
+        ${roles.map(([id, lbl]) => `<button type="button" class="seg-mini-btn ${erpRole === id ? 'active' : ''}" onclick="setErpRole('${id}')">${lbl}</button>`).join('')}
+      </div>
+    </div>
+    <div class="seg-tabs">
+      ${tabs.map(([id, lbl]) => `<button type="button" class="seg-tab ${erpTab === id ? 'active' : ''}" onclick="setErpTab('${id}')">${lbl}</button>`).join('')}
+    </div>
+  `;
+
+  if (!erpData) {
+    stage.innerHTML = `<div class="empty-center">正在加载 ERP 业财数据...</div>`;
+    return;
+  }
+
+  const invList = erpData.inventory || [];
+  const poList = erpData.purchase_orders || [];
+  const fin = erpData.finance || {};
+  const empList = erpData.employees || [];
+
+  if (erpTab === 'supply') {
+    const kpis = [
+      { label: '在管 SKU 数', val: `${erpData.sku_count || invList.length}` },
+      { label: '总可用库存', val: `${erpData.total_stock_units || 0} 件` },
+      { label: '低库存预警 SKU', val: `${erpData.low_stock_count || 0} 项` },
+      { label: '待入库采购单', val: `${erpData.pending_po_count || 0} 单` },
+    ];
+    const poRowsHtml = poList.map(po => {
+      const isPending = po.status === 'pending';
+      const triggerTag = po.trigger_type === 'auto_low_stock'
+        ? `<span class="badge badge-pending">低库存自动触发</span>`
+        : `<span class="badge badge-neutral">人工补货</span>`;
+      const statusBadge = isPending
+        ? `<span class="badge badge-draft"><span class="badge-dot"></span>待入库</span>`
+        : `<span class="badge badge-published"><span class="badge-dot"></span>已入库</span>`;
+      return `
+        <tr>
+          <td class="tabular"><strong>${escapeHtml(po.po_id)}</strong></td>
+          <td>
+            <div class="prod-name" title="${escapeHtml(po.product_title)}">${escapeHtml(po.product_title)}</div>
+            <div class="prod-id tabular">${escapeHtml(po.sku)} · ${escapeHtml(po.supplier_name)}</div>
+          </td>
+          <td>${triggerTag}</td>
+          <td class="tabular"><strong>+${Number(po.qty || 0)} 件</strong></td>
+          <td class="tabular">${formatMoney(po.total_cost_usd || 0, 2)}</td>
+          <td>${statusBadge}</td>
+          <td class="tabular" style="color:var(--text-secondary);">${isPending ? escapeHtml(po.created_by) : `${escapeHtml(po.received_by)} · ${formatShortTime(po.received_at)}`}</td>
+          <td style="text-align:right;">
+            ${isPending
+              ? `<button type="button" class="btn btn-shopify btn-sm" onclick="receiveErpPo('${escapeHtml(po.po_id)}')">确认入库</button>`
+              : `<span style="font-size:11.5px;color:var(--text-muted);">已入账</span>`}
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    const invRowsHtml = invList.map(item => {
+      const stockCls = item.is_out_of_stock ? 'badge-failed' : (item.is_low_stock ? 'badge-pending' : 'badge-published');
+      const stockTxt = item.is_out_of_stock ? '售罄 0' : (item.is_low_stock ? `预警 ${item.stock_qty} 件` : `正常 ${item.stock_qty} 件`);
+      const ownerOpts = empList.map(e => `<option value="${escapeHtml(e.emp_id)}" ${e.emp_id === item.owner_id ? 'selected' : ''}>${escapeHtml(e.name)} (${escapeHtml(e.department)})</option>`).join('');
+      return `
+        <tr>
+          <td class="tabular"><strong>${escapeHtml(item.sku)}</strong></td>
+          <td>
+            <div class="prod-name" title="${escapeHtml(item.raw_title)}" style="cursor:pointer;" onclick="goPage('review', {filter:'all', productId:'${escapeHtml(item.product_id)}'})">${escapeHtml(item.raw_title)}</div>
+            <div class="prod-id tabular">${escapeHtml(item.warehouse)} · 安全线 ${item.safety_stock} 件</div>
+          </td>
+          <td>
+            <select class="owner-select" onchange="updateErpOwner('${escapeHtml(item.product_id)}', this.value)">${ownerOpts}</select>
+          </td>
+          <td><span class="badge ${stockCls} tabular"><span class="badge-dot"></span>${stockTxt}</span></td>
+          <td class="tabular">${formatMoney(item.unit_cost_usd || 0, 2)}</td>
+          <td style="text-align:right;">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="createErpPo('${escapeHtml(item.product_id)}', 20)">+20 补货</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    stage.innerHTML = `
+      <div class="kpi-strip kpi-strip-4">
+        ${kpis.map((c, idx) => `
+          <div class="card kpi-cell spot-card stagger-in" style="--i:${idx};">
+            <div class="kpi-label">${c.label}</div>
+            <div class="kpi-value tabular">${c.val}</div>
+          </div>
+        `).join('')}
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>采购补货单（低库存自动生成与入库核销）</h2>
+          <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${poList.length} 单</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>采购单号</th><th>SKU 与供应商</th><th>触发方式</th><th>补货量</th><th>采购总额</th><th>状态</th><th>经办与时间</th><th style="text-align:right;">操作</th></tr></thead>
+            <tbody>${poRowsHtml || '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无采购补货单（库存跌破安全线或手动补货将在此生成）</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>SKU 库存台账与负责人归属</h2>
+          <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${invList.length} 个 SKU</span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>SKU 编码</th><th>商品与仓库安全线</th><th>业务负责人</th><th>实时库存</th><th>参考采购价</th><th style="text-align:right;">操作</th></tr></thead>
+            <tbody>${invRowsHtml || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无库存台账</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (erpTab === 'finance') {
+    const kpis = [
+      { label: '销售总收入', val: formatMoney(fin.revenue_usd || 0, 2) },
+      { label: '经营净利润 (P&L)', val: formatMoney(fin.operating_net_profit_usd || 0, 2) },
+      { label: '采购现金流支出', val: formatMoney(fin.procurement_cash_usd || 0, 2) },
+      { label: 'AI 内容制作投入', val: formatMoney(fin.ai_cost_usd || 0, 2) },
+    ];
+    const entries = (fin.entries || []).filter(e => erpFinFilter === 'all' || e.category === erpFinFilter);
+    const finTabs = [
+      ['all', '全部'],
+      ['revenue', '销售收入'],
+      ['cogs', 'COGS 结转'],
+      ['shipping', '物流'],
+      ['payment_fee', '收单费'],
+      ['procurement', '采购现金流'],
+    ];
+
+    stage.innerHTML = `
+      <div class="kpi-strip kpi-strip-4">
+        ${kpis.map((c, idx) => `
+          <div class="card kpi-cell spot-card stagger-in" style="--i:${idx};">
+            <div class="kpi-label">${c.label}</div>
+            <div class="kpi-value tabular">${c.val}</div>
+          </div>
+        `).join('')}
+      </div>
+      <div class="pnl-formula-bar tabular">
+        <div>
+          <strong>P&amp;L 口径：</strong>
+          收入 <strong>${formatMoney(fin.revenue_usd || 0, 2)}</strong>
+          − 已售 COGS <strong>${formatMoney(fin.cogs_usd || 0, 2)}</strong>
+          − 物流 <strong>${formatMoney(fin.shipping_usd || 0, 2)}</strong>
+          − 收单费 <strong>${formatMoney(fin.payment_fee_usd || 0, 2)}</strong>
+          − AI 费 <strong>${formatMoney(fin.ai_cost_usd || 0, 2)}</strong>
+          = 经营净利 <strong style="color:${Number(fin.operating_net_profit_usd || 0) >= 0 ? 'var(--accent-green)' : 'var(--danger)'};">${formatMoney(fin.operating_net_profit_usd || 0, 2)}</strong>
+        </div>
+        <span class="pnl-note">备货采购支出仅计入现金流，待售出时按 COGS 结转损益</span>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <h2>业财自动记账流水</h2>
+            <div class="seg-mini">
+              ${finTabs.map(([id, lbl]) => `<button type="button" class="seg-mini-btn ${erpFinFilter === id ? 'active' : ''}" onclick="setErpFinFilter('${id}')">${lbl}</button>`).join('')}
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="exportErpFinanceCsv()">导出 CSV 对账单</button>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>流水号</th><th>记账时间</th><th>科目</th><th>业务单据</th><th>收支金额</th><th>备注说明</th></tr></thead>
+            <tbody>
+              ${entries.map(e => `
+                <tr>
+                  <td class="tabular">${escapeHtml(e.entry_id)}</td>
+                  <td class="tabular" style="color:var(--text-secondary);">${formatShortTime(e.created_at)}</td>
+                  <td><span class="badge ${e.direction === 'in' ? 'badge-published' : (e.category === 'procurement' ? 'badge-draft' : 'badge-neutral')}">${escapeHtml(e.category_label)}</span></td>
+                  <td class="tabular">${escapeHtml(e.ref_id)}</td>
+                  <td class="tabular" style="font-weight:700;color:${e.direction === 'in' ? 'var(--accent-green)' : 'var(--text)'};">${e.direction === 'in' ? '+' : '-'}${formatMoney(e.amount_usd || 0, 2)}</td>
+                  <td style="color:var(--text-secondary);">${escapeHtml(e.memo)}</td>
+                </tr>
+              `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">暂无财务流水记录</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // HR 组织与人效提成 Tab
+  const totalComm = empList.reduce((s, e) => s + Number(e.estimated_commission_usd || 0), 0);
+  stage.innerHTML = `
+    <div class="card hr-add-bar">
+      <strong style="font-size:12.5px;">新增团队成员</strong>
+      <input id="hrNewName" class="input" style="width:140px;" type="text" placeholder="姓名（如：赵敏）" />
+      <input id="hrNewDept" class="input" style="width:130px;" type="text" value="运营部" placeholder="部门" />
+      <select id="hrNewRole" class="select" style="width:130px;">
+        <option value="ops" selected>运营 (ops)</option>
+        <option value="supply_chain">供应链</option>
+        <option value="finance">财务</option>
+      </select>
+      <input id="hrNewPct" class="input tabular" style="width:110px;" type="number" step="0.5" min="0" max="50" value="6" title="提成比例 (%)" />
+      <button type="button" class="btn btn-primary btn-sm" onclick="createErpEmployee()">新增成员</button>
+      <span class="tabular" style="margin-left:auto;font-size:12px;color:var(--text-secondary);">团队累计预估提成：<strong style="color:var(--accent-green);">${formatMoney(totalComm, 2)}</strong></span>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>组织架构与自动化绩效核算</h2>
+        <span class="tabular" style="font-size:12px;color:var(--text-secondary);">共 ${empList.length} 人</span>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead><tr><th>成员</th><th>RBAC 权限</th><th>负责 SKU</th><th>出单数</th><th>贡献营收</th><th>贡献净利</th><th>预估提成</th></tr></thead>
+          <tbody>
+            ${empList.map(e => `
+              <tr>
+                <td>
+                  <strong>${escapeHtml(e.name)}</strong>
+                  <div class="prod-id tabular">${escapeHtml(e.emp_id)} · ${escapeHtml(e.department)}</div>
+                </td>
+                <td><span class="badge badge-neutral">${escapeHtml(e.role_label)}</span></td>
+                <td class="tabular">${Number(e.sku_count || 0)}</td>
+                <td class="tabular">${Number(e.orders_count || 0)} 单</td>
+                <td class="tabular">${formatMoney(e.revenue_usd || 0, 2)}</td>
+                <td class="tabular">${formatMoney(e.net_profit_usd || 0, 2)}</td>
+                <td>
+                  <div class="tabular" style="font-weight:700;color:var(--accent-green);">${formatMoney(e.estimated_commission_usd || 0, 2)}</div>
+                  <div class="prod-id tabular">提成 ${Number(e.commission_pct || 0)}%</div>
+                </td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
 function renderSystemPage(animate = false) {
   if (!sysStatus) return;
   const st = sysStatus;
+  const wf = st.workflow || activeWorkflowMeta || {};
   const items = [
     { name: '大脑模型', ok: st.llm.ready, val: st.llm.model, icon: ICON_CPU },
     { name: '生图模型', ok: st.image.ready, val: st.image.model, icon: ICON_IMAGE },
     { name: '视频模型', ok: st.video.ready, val: st.video.model, icon: ICON_VIDEO },
-    { name: '独立站店铺', ok: st.shopify.ready, val: st.shopify.domain || '未配置', icon: ICON_STORE },
+    { name: '自研商城', ok: true, val: '/store（本地 SQLite 实时闭环）', icon: ICON_STORE },
+    { name: '工作流引擎', ok: true, val: `${wf.engine || 'Langflow DAG'} · ${wf.source_label || '画布拓扑'}（${wf.node_count || 0} 节点）`, icon: ICON_CPU },
   ];
   const liveCount = items.filter(x => x.ok).length;
   const heroEl = document.getElementById('sysHero');
   if (heroEl) {
-    const modeTxt = st.mock_mode ? '强制模拟' : '按模块自动感知';
+    const offline = !!st.offline_demo;
+    const modeTxt = offline ? '离线演示降级（不改 .env）' : (st.mock_mode ? '强制模拟' : '按模块自动感知');
     heroEl.innerHTML = `
       <div class="card sys-hero spot-card${animate ? ' stagger-in' : ''}" style="--i:0;">
         <div class="sys-hero-left">
-          <span class="${liveCount > 0 ? 'pulse-dot' : 'dot dot-mock'}"></span>
+          <span class="${liveCount > 0 && !offline ? 'pulse-dot' : 'dot dot-mock'}"></span>
           <span class="tabular">已连接引擎 ${liveCount} / ${items.length}</span>
+          <span class="badge badge-neutral">${modeTxt}</span>
         </div>
-        <span class="badge badge-neutral">${modeTxt}</span>
+        <div class="sys-hero-actions">
+          <button id="offlineDemoToggle" type="button" class="btn ${offline ? 'btn-shopify' : 'btn-secondary'} btn-sm" onclick="toggleOfflineDemo(${!offline})">
+            ${offline ? '已开启离线演示 · 点击恢复' : '开启线下无网演示模式'}
+          </button>
+        </div>
       </div>
     `;
   }
@@ -1302,20 +2875,170 @@ function renderSystemPage(animate = false) {
       <div class="sys-val">${escapeHtml(it.val)}</div>
     </div>
   `).join('');
+  renderStoreMemoryPanel();
+}
+
+function renderStoreMemoryPanel() {
+  const wrap = document.getElementById('sysMemoryWrap');
+  if (!wrap) return;
+  const mem = storeMemoryData || {
+    rules: [],
+    rule_count: 0,
+    max_rules: 12,
+    dedup_count: 0,
+    dedup_titles: [],
+    published_sample_count: 0,
+    rejected_sample_count: 0,
+  };
+  const rules = Array.isArray(mem.rules) ? mem.rules : [];
+  const typeLabelMap = {
+    visual: '视觉规范',
+    sourcing: '选品避坑',
+    copy: '文案风格',
+    video: '视频运镜',
+  };
+  const srcLabel = (r) => (r.source === 'manual' ? '人工置顶' : (r.source === 'feedback' ? '返工沉淀' : '历史提炼'));
+  const rulesHtml = rules.length
+    ? rules.map(r => `
+      <div class="mem-rule-item">
+        <div class="mem-rule-main">
+          <span class="badge badge-neutral">${typeLabelMap[r.rule_type] || '通用偏好'}</span>
+          <span class="badge ${r.pinned ? 'badge-published' : 'badge-neutral'}">${srcLabel(r)}</span>
+          <span class="mem-rule-text">${escapeHtml(r.content || '')}</span>
+        </div>
+        <div class="mem-rule-ops">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="toggleStoreMemoryPin('${escapeHtml(r.rule_id)}', ${!r.pinned})">${r.pinned ? '取消置顶' : '置顶'}</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="deleteStoreMemoryRule('${escapeHtml(r.rule_id)}')">删除</button>
+        </div>
+      </div>
+    `).join('')
+    : `<div style="font-size:12px;color:var(--text-muted);padding:6px 2px;">暂无店群记忆规则，可手动添加置顶约束或一键从历史商品中提炼。</div>`;
+
+  wrap.innerHTML = `
+    <div class="card mem-card">
+      <div class="mem-head">
+        <div class="mem-head-left">
+          <span style="font-size:14px;font-weight:600;color:var(--text);">AI 店群记忆</span>
+          <span class="badge badge-neutral tabular">精选规则 ${Number(mem.rule_count || 0)} / ${Number(mem.max_rules || 12)}</span>
+          <span class="badge badge-neutral tabular">去重款 ${Number(mem.dedup_count || 0)}</span>
+        </div>
+        <div class="mem-head-actions">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="distillStoreMemory()">AI 提炼历史经验</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="clearAiStoreMemory()">清空 AI 规则</button>
+        </div>
+      </div>
+      <div class="mem-stat-row tabular">
+        <span>自动防撞款 <strong>${Number(mem.dedup_count || 0)}</strong> 款</span>
+        <span>已上架样本 <strong>${Number(mem.published_sample_count || 0)}</strong></span>
+        <span>已淘汰避坑 <strong>${Number(mem.rejected_sample_count || 0)}</strong></span>
+      </div>
+      <div class="mem-add-row">
+        <select id="memRuleTypeSelect" class="mem-select" aria-label="记忆规则类别">
+          <option value="visual">视觉规范</option>
+          <option value="sourcing">选品避坑</option>
+          <option value="copy">文案风格</option>
+          <option value="video">视频运镜</option>
+        </select>
+        <input id="memRuleInput" type="text" class="mem-input" maxlength="120" placeholder="输入跨商品通用偏好（例如：所有主图禁用暖黄滤镜、短视频保持稳推镜头）" onkeydown="if(event.key==='Enter'){event.preventDefault();addStoreMemoryRule();}" />
+        <button type="button" class="btn btn-primary btn-sm" onclick="addStoreMemoryRule()">添加并置顶</button>
+      </div>
+      <div class="mem-rule-list">${rulesHtml}</div>
+    </div>
+  `;
+}
+
+async function addStoreMemoryRule() {
+  const input = document.getElementById('memRuleInput');
+  const sel = document.getElementById('memRuleTypeSelect');
+  const content = (input ? input.value : '').trim();
+  const ruleType = sel ? sel.value : 'visual';
+  if (!content) return showToast('请输入规则内容', 'err');
+  try {
+    const res = await apiFetch('/api/memory/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, rule_type: ruleType, pinned: true }),
+    });
+    if (input) input.value = '';
+    storeMemoryData = res.overview || storeMemoryData;
+    renderStoreMemoryPanel();
+    showToast('已添加并置顶店群规则', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function toggleStoreMemoryPin(ruleId, pinned) {
+  try {
+    const res = await apiFetch(`/api/memory/rules/${encodeURIComponent(ruleId)}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: !!pinned }),
+    });
+    storeMemoryData = res.overview || storeMemoryData;
+    renderStoreMemoryPanel();
+    showToast(pinned ? '已置顶规则' : '已取消置顶', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function deleteStoreMemoryRule(ruleId) {
+  try {
+    const res = await apiFetch(`/api/memory/rules/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+    storeMemoryData = res.overview || storeMemoryData;
+    renderStoreMemoryPanel();
+    showToast('已删除规则', 'info');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function distillStoreMemory() {
+  try {
+    storeMemoryData = await apiFetch('/api/memory/distill', { method: 'POST' });
+    renderStoreMemoryPanel();
+    showToast('已从历史商品提炼店群经验', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function clearAiStoreMemory() {
+  try {
+    const res = await apiFetch('/api/memory/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_pinned: false }),
+    });
+    storeMemoryData = res.overview || storeMemoryData;
+    renderStoreMemoryPanel();
+    showToast(`已清理 ${Number(res.removed || 0)} 条非置顶 AI 规则`, 'info');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
 }
 
 async function loadAll(notify = false, animFlag = null) {
   try {
-    const [st, m, products, jobs] = await Promise.all([
+    const [st, m, products, jobs, ordersRes, erpRes, wfMeta, memRes] = await Promise.all([
       apiFetch('/api/system/status'),
       apiFetch('/api/metrics'),
       apiFetch('/api/products'),
       apiFetch('/api/jobs'),
+      apiFetch('/api/orders'),
+      apiFetch('/api/erp/overview'),
+      apiFetch('/api/workflow/active').catch(() => null),
+      apiFetch('/api/memory').catch(() => null),
     ]);
     sysStatus = st;
+    activeWorkflowMeta = wfMeta;
+    storeMemoryData = memRes;
     metricsData = m;
     allProducts = products;
     activeJobs = jobs;
+    allOrders = (ordersRes && Array.isArray(ordersRes.orders)) ? ordersRes.orders : [];
+    erpData = erpRes || null;
     for (const j of jobs) {
       if (j.status === 'completed' || j.status === 'failed') {
         knownFinishedJobs.add(j.job_id);
@@ -1326,9 +3049,14 @@ async function loadAll(notify = false, animFlag = null) {
 
     renderTopStorePill();
     renderPendingBadge();
+    renderOrdersBadge();
+    renderErpBadge();
     renderJobDock();
     renderOverviewPage(doAnim && currentPage === 'overview');
     renderSystemPage(doAnim && currentPage === 'system');
+    if (currentPage === 'create') renderAutopilotStage();
+    if (currentPage === 'orders') renderOrdersPage();
+    if (currentPage === 'erp') renderErpPage();
     if (currentPage === 'review') renderReviewPage();
     if (activeStageModal) renderStageModal();
     if (jobs.some(j => j.status === 'queued' || j.status === 'running')) {
@@ -1384,15 +3112,190 @@ async function runNewTask() {
 }
 
 async function saveTitle(pid) {
-  const title = document.getElementById('title_' + pid).value;
+  const titleEl = document.getElementById('title_' + pid);
+  const title = titleEl ? titleEl.value : '';
+  const payload = { title };
+  const bulletsEl = document.getElementById('bulletsEdit_' + pid);
+  if (bulletsEl) {
+    payload.bullet_points = bulletsEl.value.split('\n').map(s => s.trim()).filter(Boolean);
+    getComposerDraft(pid).editingBullets = false;
+    saveDraftsToSession();
+  }
+  try {
+    const updated = await apiFetch(`/api/products/${pid}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    await loadAll();
+    showToast(updated.sourcing?.compliance_status === 'green' ? '已保存并合规通过' : '已保存', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function saveBullets(pid) {
+  const bulletsEl = document.getElementById('bulletsEdit_' + pid);
+  if (!bulletsEl) return;
+  const titleEl = document.getElementById('title_' + pid);
+  const payload = {
+    bullet_points: bulletsEl.value.split('\n').map(s => s.trim()).filter(Boolean),
+  };
+  if (titleEl) payload.title = titleEl.value;
+  try {
+    const updated = await apiFetch(`/api/products/${pid}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    getComposerDraft(pid).editingBullets = false;
+    saveDraftsToSession();
+    await loadAll();
+    showToast(updated.sourcing?.compliance_status === 'green' ? '卖点已保存，合规检查通过' : '卖点已保存', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function savePricing(pid) {
+  const p = allProducts.find(x => x.product_id === pid);
+  if (!p) return;
+  const pricing = getEffectivePricingDraft(p);
   try {
     await apiFetch(`/api/products/${pid}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ pricing }),
+    });
+    getComposerDraft(pid).pricingDraft = null;
+    saveDraftsToSession();
+    await loadAll();
+    showToast('定价已保存并同步前台售价', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function localizeProduct(pid) {
+  if (localizingPid) return;
+  localizingPid = pid;
+  const p = allProducts.find(x => x.product_id === pid);
+  if (p && currentPage === 'review') renderProductDetail(p, false);
+  try {
+    await apiFetch(`/api/products/${pid}/localize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locales: ['de', 'ja'] }),
+    });
+    getComposerDraft(pid).previewLocale = 'de';
+    saveDraftsToSession();
+    localizingPid = null;
+    await loadAll();
+    showToast('已生成德语 (DE) 与日语 (JA) 文案', 'ok');
+  } catch (err) {
+    localizingPid = null;
+    await loadAll();
+    showToast(err.message, 'err');
+  }
+}
+
+async function toggleOfflineDemo(enabled) {
+  try {
+    await apiFetch('/api/system/offline-demo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
     });
     await loadAll();
-    showToast('已保存', 'ok');
+    showToast(enabled ? '已切换为线下离线演示模式' : '已恢复环境实时配置', 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function createErpPo(pid, qty = 20) {
+  try {
+    const po = await apiFetch('/api/erp/purchase-orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ product_id: pid, qty }),
+    });
+    await loadAll();
+    showToast(`已生成采购补货单 ${po.po_id} (+${qty} 件)`, 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function receiveErpPo(poId) {
+  try {
+    const po = await apiFetch(`/api/erp/purchase-orders/${poId}/receive`, { method: 'POST' });
+    await loadAll();
+    showToast(`采购单 ${po.po_id} 已入库（+${po.qty} 件已回补）`, 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function updateErpOwner(pid, ownerId) {
+  try {
+    await apiFetch(`/api/erp/inventory/${pid}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ owner_id: ownerId }),
+    });
+    await loadAll();
+    showToast('已更新商品负责人与绩效归属', 'ok');
+  } catch (err) {
+    await loadAll();
+    showToast(err.message, 'err');
+  }
+}
+
+async function createErpEmployee() {
+  const name = (document.getElementById('hrNewName')?.value || '').trim();
+  const department = (document.getElementById('hrNewDept')?.value || '').trim();
+  const role = document.getElementById('hrNewRole')?.value || 'ops';
+  const commission_pct = Number(document.getElementById('hrNewPct')?.value || 5);
+  if (!name) return showToast('请输入成员姓名', 'err');
+  try {
+    await apiFetch('/api/erp/employees', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, department, role, commission_pct }),
+    });
+    const nameEl = document.getElementById('hrNewName');
+    if (nameEl) nameEl.value = '';
+    await loadAll();
+    showToast(`已新增成员「${name}」`, 'ok');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function exportErpFinanceCsv() {
+  try {
+    const res = await fetch('/api/erp/finance/export.csv', {
+      headers: { 'X-ERP-Role': erpRole },
+    });
+    if (!res.ok) {
+      let msg = `导出失败（${res.status}）`;
+      try {
+        const d = await res.json();
+        if (d && d.detail) msg = d.detail;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'erp_finance_ledger.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('已导出 UTF-8 BOM 财务对账单 CSV', 'ok');
   } catch (err) {
     showToast(err.message, 'err');
   }
@@ -1425,27 +3328,44 @@ async function enqueueProductJob(url, body, pid) {
     renderJobDock();
     renderGalleryGhosts(pid);
     ensureJobPolling();
+    return job;
   } catch (err) {
     showToast(err.message, 'err');
+    return null;
   }
 }
 
 async function submitComposer(pid) {
   const d = getComposerDraft(pid);
   if (d.tab === 'video') {
+    const p = allProducts.find(x => x.product_id === pid);
+    const anchor = getSelectedVideoAnchor(p, d);
     return enqueueProductJob(`/api/jobs/products/${pid}/video`, {
       prompt: (d.videoPrompt || '').trim(),
-      ratio: d.videoRatio || '16:9',
+      ratio: d.videoRatio || (anchor ? 'adaptive' : '16:9'),
       size: d.videoSize || '768P',
+      source_image_asset_id: anchor ? anchor.asset_id : '',
+      use_first_frame: !!(d.videoUseFirstFrame && anchor),
     }, pid);
   }
   const iPrompt = (d.imagePrompt || '').trim();
-  if (!iPrompt) return showToast('请输入生图提示词', 'err');
-  return enqueueProductJob(`/api/jobs/products/${pid}/redraw`, {
+  const refUrl = (d.refImageUrl || '').trim();
+  if (!iPrompt && !refUrl) return showToast('请输入生图提示词或上传参考图', 'err');
+  const job = await enqueueProductJob(`/api/jobs/products/${pid}/redraw`, {
     feedback_prompt: iPrompt,
     mode: d.imageMode || 'direct',
     count: Number(d.imageCount || 1),
+    reference_image_url: refUrl,
   }, pid);
+  if (job && refUrl) {
+    d.refImageUrl = '';
+    d.refWidth = 0;
+    d.refHeight = 0;
+    saveDraftsToSession();
+    const p = allProducts.find(x => x.product_id === pid);
+    if (p && currentPage === 'review') renderProductDetail(p, false);
+  }
+  return job;
 }
 
 async function rejectProduct(pid) {
@@ -1469,20 +3389,57 @@ async function deleteProduct(pid) {
   }
 }
 
-async function publishProduct(pid, immediate) {
+async function unpublishProduct(pid) {
+  try {
+    await apiFetch(`/api/products/${pid}/unpublish`, { method: 'POST' });
+    await loadAll();
+    showToast('已从自研商城下架', 'info');
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+async function publishProduct(pid, immediate, channel = 'self_hosted') {
   try {
     await apiFetch(`/api/products/${pid}/publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ publish_immediately: immediate }),
+      body: JSON.stringify({ publish_immediately: immediate, channel }),
     });
     await loadAll();
-    showToast(immediate ? '已上架' : '已存草稿', 'ok');
+    showToast(immediate ? (channel === 'shopify' ? '已推送 Shopify' : '已上架自研商城') : '已存草稿', 'ok');
   } catch (err) {
-    showToast('上架失败：' + err.message, 'err');
+    await loadAll();
+    showToast(err.message, 'err');
   }
 }
 
+async function syncPendingVideoTasks(pid) {
+  try {
+    const data = await apiFetch(`/api/products/${pid}/sync-video-tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const res = (data && data.result) || {};
+    await loadAll(false);
+    if (Number(res.completed || 0) > 0) {
+      showToast(`已从云端取回 ${res.completed} 条成品视频`, 'ok');
+    } else if (Number(res.failed || 0) > 0) {
+      showToast((res.messages && res.messages[0]) || '云端视频任务已失败', 'err');
+    } else {
+      showToast((res.messages && res.messages[0]) || '云端仍在转存中，请稍后再试', 'info');
+    }
+  } catch (err) {
+    showToast(err.message, 'err');
+  }
+}
+
+const initParams = new URLSearchParams(location.search);
 const initHash = location.hash.replace('#', '');
-goPage(VALID_PAGES.includes(initHash) ? initHash : 'overview');
+const targetPage = initParams.get('page') || initHash;
+const targetPid = initParams.get('product_id') || null;
+renderDiscoverList();
+setCreateMode('autopilot');
+goPage(VALID_PAGES.includes(targetPage) ? targetPage : 'overview', targetPid ? { productId: targetPid } : {});
 loadAll(false, true);

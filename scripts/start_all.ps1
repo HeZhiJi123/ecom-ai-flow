@@ -403,7 +403,7 @@ function Start-Services {
         } catch {}
     }
 
-    # 自动确保预置 4 节点全链路工作流已生成并配置由 Langflow 自动导入
+    # 自动确保预置 5 节点全链路工作流已生成并配置由 Langflow 自动导入
     $FlowsDir = Join-Path $ProjectRoot "flows"
     $DefaultFlowFile = Join-Path $FlowsDir "ecom_full_pipeline.json"
     if (-not $OnlyDashboard) {

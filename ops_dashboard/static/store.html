@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NOVA STUDIO — Cross-Border Storefront</title>
+  <link rel="stylesheet" href="/static/store.css" />
+</head>
+<body>
+  <div class="store-toast-wrap" id="storeToastWrap"></div>
+
+  <header class="store-nav">
+    <div class="store-nav-inner">
+      <a class="store-logo" href="/store" onclick="event.preventDefault(); navigateHome()">
+        <span class="logo-mark">N</span>
+        <span>NOVA STUDIO</span>
+      </a>
+
+      <div class="store-search-wrap">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+        </svg>
+        <input id="storeSearch" class="store-search-input" type="text" placeholder="Search products..." oninput="onStoreSearch(this.value)" onkeydown="onStoreSearchKey(event)" />
+      </div>
+
+      <div class="store-nav-actions">
+        <div class="locale-switcher" id="localeSwitcher" role="group" aria-label="Language and currency">
+          <button type="button" class="loc-btn active" data-loc="en" onclick="setStoreLocale('en')">EN · USD</button>
+          <button type="button" class="loc-btn" data-loc="de" onclick="setStoreLocale('de')">DE · EUR</button>
+          <button type="button" class="loc-btn" data-loc="ja" onclick="setStoreLocale('ja')">JA · JPY</button>
+        </div>
+
+        <a class="ops-back-link" href="/" target="_blank" title="Open Operations Workbench">OPS ↗</a>
+
+        <button type="button" class="bag-trigger" onclick="toggleBagDrawer(true)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/>
+          </svg>
+          <span id="bagLabel">Bag</span>
+          <span id="bagCountBadge" class="bag-badge tabular">0</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="store-main" id="storeMain"></main>
+
+  <!-- 右侧购物袋与模拟结账抽屉 -->
+  <div class="drawer-backdrop" id="bagBackdrop" onclick="toggleBagDrawer(false)"></div>
+  <aside class="bag-drawer" id="bagDrawer" aria-hidden="true">
+    <div class="bag-head">
+      <div class="bag-title-wrap">
+        <h2 id="bagDrawerTitle">Shopping Bag</h2>
+        <span id="bagDrawerSub" class="tabular" style="font-size:12px;color:var(--s-muted);">0 items</span>
+      </div>
+      <button type="button" class="icon-close-btn" onclick="toggleBagDrawer(false)" aria-label="Close">×</button>
+    </div>
+
+    <div class="bag-body" id="bagBody"></div>
+
+    <div class="bag-foot" id="bagFoot"></div>
+  </aside>
+
+  <script src="/static/store.js"></script>
+</body>
+</html>

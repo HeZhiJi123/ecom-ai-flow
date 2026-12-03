@@ -13,6 +13,8 @@ venv/
 # 环境变量与密钥（严禁上传至 GitHub）
 .env
 .env.local
+.env.bak
+*.bak
 
 # 本地运行数据与媒体资产
 storage/

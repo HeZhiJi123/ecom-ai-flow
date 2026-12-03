@@ -6,6 +6,20 @@ from pydantic import BaseModel
 
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 _PLACEHOLDER_MARKERS = ("your_", "shpat_xxx", "placeholder", "change_me")
+# 仅驻留内存的线下演示降级开关（绝不写回 .env）
+_RUNTIME_OFFLINE_DEMO = False
+
+
+def set_offline_demo_mode(enabled: bool) -> bool:
+    """设置内存级离线演示开关（方便线下无网或弱网环境一键流畅演示）。"""
+    global _RUNTIME_OFFLINE_DEMO
+    _RUNTIME_OFFLINE_DEMO = bool(enabled)
+    return _RUNTIME_OFFLINE_DEMO
+
+
+def is_offline_demo_mode() -> bool:
+    """返回当前是否开启了内存级离线演示模式。"""
+    return _RUNTIME_OFFLINE_DEMO
 
 
 def _read_dotenv_dict() -> dict[str, str]:
@@ -35,6 +49,15 @@ def _as_bool(val: str, default: bool = False) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _as_int(val: str, default: int, min_v: int, max_v: int) -> int:
+    """安全解析整数字段并限制合法边界。"""
+    try:
+        parsed = int(str(val or "").strip())
+    except Exception:
+        return default
+    return max(min_v, min(max_v, parsed))
+
+
 def _is_real_secret(val: str) -> bool:
     """判断凭据是否为非空且非模板占位符。"""
     cleaned = val.strip().lower()
@@ -54,10 +77,12 @@ class Settings(BaseModel):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
 
-    # 2. 生图模型（默认 token01.net Seedream）
+    # 2. 生图模型（默认 stariver.top gpt-image-2.6-sunburst，兼容 /images/generations 与 /responses）
     image_api_key: str = ""
-    image_base_url: str = "https://token01.net/v1"
-    image_model: str = "Doubao-Seedream-5.0-flash"
+    image_base_url: str = "https://stariver.top/v1"
+    image_model: str = "gpt-image-2.6-sunburst"
+    image_wire_api: str = "auto"
+    image_extra_headers: str = ""
 
     # 3. 图生视频模型（默认 token01.net MiniMax-H3）
     enable_video_gen: bool = False
@@ -66,6 +91,8 @@ class Settings(BaseModel):
     video_model: str = "MiniMax-H3"
     video_size: str = "768P"
     video_ratio: str = "16:9"
+    video_poll_timeout_sec: int = 600
+    video_transfer_grace_sec: int = 360
 
     # 4. Shopify 独立站配置
     shopify_shop_domain: str = ""
@@ -112,6 +139,9 @@ def get_settings() -> Settings:
     if _as_bool(os.environ.get("ECOM_FORCE_MOCK", ""), default=False):
         mock_raw = "forced_mock"
         mock_flag = True
+    elif _RUNTIME_OFFLINE_DEMO:
+        mock_raw = "offline_demo"
+        mock_flag = True
     else:
         mock_raw = _get_val("MOCK_MODE", "auto", dotenv_map).strip().lower() or "auto"
         mock_flag = _as_bool(mock_raw, default=False)
@@ -123,19 +153,25 @@ def get_settings() -> Settings:
         llm_base_url=_get_val("LLM_BASE_URL", "https://api.deepseek.com/v1", dotenv_map),
         llm_model=_get_val("LLM_MODEL", "deepseek-chat", dotenv_map),
         image_api_key=_get_val("IMAGE_API_KEY", "", dotenv_map),
-        image_base_url=_get_val("IMAGE_BASE_URL", "https://token01.net/v1", dotenv_map),
-        image_model=_get_val("IMAGE_MODEL", "Doubao-Seedream-5.0-flash", dotenv_map),
+        image_base_url=_get_val("IMAGE_BASE_URL", "https://stariver.top/v1", dotenv_map),
+        image_model=_get_val("IMAGE_MODEL", "gpt-image-2.6-sunburst", dotenv_map),
+        image_wire_api=(_get_val("IMAGE_WIRE_API", "auto", dotenv_map).strip().lower() or "auto"),
+        image_extra_headers=_get_val("IMAGE_EXTRA_HEADERS", "", dotenv_map),
         enable_video_gen=_as_bool(_get_val("ENABLE_VIDEO_GEN", "false", dotenv_map), default=False),
         video_api_key=_get_val("VIDEO_API_KEY", "", dotenv_map),
         video_base_url=_get_val("VIDEO_BASE_URL", "https://token01.net/v1", dotenv_map),
         video_model=_get_val("VIDEO_MODEL", "MiniMax-H3", dotenv_map) or "MiniMax-H3",
         video_size=_get_val("VIDEO_SIZE", "768P", dotenv_map) or "768P",
         video_ratio=_get_val("VIDEO_RATIO", "16:9", dotenv_map) or "16:9",
+        video_poll_timeout_sec=_as_int(_get_val("VIDEO_POLL_TIMEOUT_SEC", "600", dotenv_map), 600, 10, 1800),
+        video_transfer_grace_sec=_as_int(_get_val("VIDEO_TRANSFER_GRACE_SEC", "360", dotenv_map), 360, 0, 900),
         shopify_shop_domain=_get_val("SHOPIFY_SHOP_DOMAIN", "", dotenv_map),
         shopify_access_token=_get_val("SHOPIFY_ACCESS_TOKEN", "", dotenv_map),
         shopify_api_version=_get_val("SHOPIFY_API_VERSION", "2025-10", dotenv_map),
-        ecom_db_path=_get_val("ECOM_DB_PATH", "./storage/ecommerce_mvp.db", dotenv_map),
-        media_storage_dir=_get_val("MEDIA_STORAGE_DIR", "./storage/media", dotenv_map),
+        ecom_db_path=(os.environ.get("ECOM_TEST_DB_PATH") or "").strip()
+        or _get_val("ECOM_DB_PATH", "./storage/ecommerce_mvp.db", dotenv_map),
+        media_storage_dir=(os.environ.get("ECOM_TEST_MEDIA_DIR") or "").strip()
+        or _get_val("MEDIA_STORAGE_DIR", "./storage/media", dotenv_map),
         ops_dashboard_port=int(_get_val("OPS_DASHBOARD_PORT", "8501", dotenv_map)),
         langflow_host=_get_val("LANGFLOW_HOST", "127.0.0.1", dotenv_map) or "127.0.0.1",
         langflow_port=int(_get_val("LANGFLOW_PORT", "7860", dotenv_map)),

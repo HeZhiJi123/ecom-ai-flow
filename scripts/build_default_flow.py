@@ -1,12 +1,18 @@
-"""构建开箱即用的 4 节点跨境电商全链路 Langflow 预置工作流 JSON。"""
+"""构建开箱即用的 5 节点跨境电商全链路 Langflow 预置工作流 JSON。"""
 
 import json
 from pathlib import Path
+import sys
 from typing import Any
+
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 from lfx.graph import Graph
 
 from custom_components.ecommerce.creative_node import EcomCreativeComponent
+from custom_components.ecommerce.review_rework_node import EcomReviewReworkComponent
 from custom_components.ecommerce.shopify_publish_node import EcomShopifyPublishComponent
 from custom_components.ecommerce.sourcing_node import EcomSourcingComponent
 from custom_components.ecommerce.video_node import EcomVideoComponent
@@ -15,10 +21,11 @@ DEFAULT_FLOW_ID = "e0a1f001-0000-4000-8000-000000000001"
 DEFAULT_ENDPOINT_NAME = "ecom-full-pipeline"
 
 _NODE_POSITIONS = {
-    "EcomSourcingComponent": {"x": 80, "y": 220},
-    "EcomCreativeComponent": {"x": 540, "y": 220},
-    "EcomVideoComponent": {"x": 1000, "y": 220},
-    "EcomShopifyPublishComponent": {"x": 1460, "y": 220},
+    "EcomSourcingComponent": {"x": 60, "y": 200},
+    "EcomCreativeComponent": {"x": 480, "y": 200},
+    "EcomVideoComponent": {"x": 900, "y": 200},
+    "EcomReviewReworkComponent": {"x": 1320, "y": 200},
+    "EcomShopifyPublishComponent": {"x": 1740, "y": 200},
 }
 
 
@@ -31,7 +38,7 @@ def _escape_handle(obj: dict[str, Any], *, compact: bool = False) -> str:
 
 
 def build_default_flow() -> Path:
-    """生成并保存预置 4 节点全链路工作流至 flows/ecom_full_pipeline.json。"""
+    """生成并保存预置 5 节点全链路工作流至 flows/ecom_full_pipeline.json。"""
     project_root = Path(__file__).resolve().parent.parent
     flows_dir = project_root / "flows"
     flows_dir.mkdir(parents=True, exist_ok=True)
@@ -40,11 +47,12 @@ def build_default_flow() -> Path:
     n1 = EcomSourcingComponent()
     n2 = EcomCreativeComponent().set(in_product_ctx=n1.run_node)
     n3 = EcomVideoComponent().set(in_product_ctx=n2.run_node)
-    n4 = EcomShopifyPublishComponent().set(in_product_ctx=n3.run_node)
+    n4 = EcomReviewReworkComponent().set(in_product_ctx=n3.run_node)
+    n5 = EcomShopifyPublishComponent().set(in_product_ctx=n4.run_node)
 
-    flow = Graph(start=n1, end=n4).dump(
+    flow = Graph(start=n1, end=n5).dump(
         name="跨境电商 AI 全链路工作流",
-        description="选品评估 -> 英文文案与场景生图 -> 短视频 -> Shopify 上架",
+        description="AI 联网选品 -> 多语与主图(图生图) -> 视频 ROI 决策 -> 审核门禁/打回返工 -> 双渠道合规上架与 ERP 同步",
     )
 
     flow["id"] = DEFAULT_FLOW_ID
@@ -55,13 +63,14 @@ def build_default_flow() -> Path:
     for idx, node in enumerate(flow["data"]["nodes"]):
         node_id = node.get("id", "")
         prefix = node_id.split("-")[0]
-        pos = dict(_NODE_POSITIONS.get(prefix, {"x": 80 + idx * 460, "y": 220}))
+        pos = dict(_NODE_POSITIONS.get(prefix, {"x": 60 + idx * 420, "y": 200}))
         node["type"] = "genericNode"
         node["position"] = pos
         node["positionAbsolute"] = dict(pos)
         node["selected"] = False
         node["dragging"] = False
-        node["measured"] = {"width": 320, "height": 380}
+        node["measured"] = {"width": 320, "height": 420}
+    flow["data"]["nodes"].sort(key=lambda n: float(n["position"]["x"]))
 
     # 补齐 React Flow 连线所需的转义 sourceHandle / targetHandle / id
     for edge in flow["data"]["edges"]:
@@ -77,7 +86,7 @@ def build_default_flow() -> Path:
         edge["selected"] = False
         edge["className"] = ""
 
-    flow["data"]["viewport"] = {"x": 40, "y": 60, "zoom": 0.78}
+    flow["data"]["viewport"] = {"x": 20, "y": 60, "zoom": 0.64}
 
     out_path.write_text(json.dumps(flow, ensure_ascii=False, indent=2), encoding="utf-8")
     return out_path

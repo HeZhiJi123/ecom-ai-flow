@@ -6,6 +6,27 @@
           "node": {
             "template": {
               "_type": "Component",
+              "auto_discover": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "auto_discover",
+                "value": true,
+                "display_name": "启用 AI 联网自动挖掘选品",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              },
               "code": {
                 "type": "code",
                 "required": true,
@@ -13,7 +34,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "\"\"\"Langflow 节点 1：AI 选品采集与评估。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import FloatInput, MessageTextInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.pipeline import run_sourcing_step\n\n\nclass EcomSourcingComponent(Component):\n    \"\"\"输入竞品链接或商品描述，输出结构化 ProductContext 选品评估报告。\"\"\"\n\n    display_name = \"1. AI 选品评估 (Sourcing)\"\n    description = \"抓取商品信息并由 DeepSeek 评估卖点、预估毛利与侵权风险。\"\n    icon = \"search\"\n    name = \"EcomSourcing\"\n\n    inputs = [\n        MessageTextInput(\n            name=\"source_input\",\n            display_name=\"竞品链接或商品描述\",\n            info=\"支持输入 Shopify 竞品 URL 或中文/英文商品关键词描述\",\n            value=\"Minimalist Portable Espresso Maker for Camping\",\n        ),\n        FloatInput(\n            name=\"estimated_cost_usd\",\n            display_name=\"预估采购成本 (USD)\",\n            value=8.5,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        ctx = run_sourcing_step(\n            source_input=self.source_input,\n            estimated_cost_usd=float(self.estimated_cost_usd),\n        )\n        self.status = f\"选品完成 | 评分: {ctx.sourcing.score} | 毛利: {ctx.sourcing.estimated_margin_pct}% | 成本: ${ctx.total_cost_usd}\"\n        return Data(data=ctx.model_dump())\n",
+                "value": "\"\"\"Langflow 节点 1：AI 联网选品挖掘与评估。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, FloatInput, MessageTextInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.pipeline import discover_trending_products, run_sourcing_step\n\n\nclass EcomSourcingComponent(Component):\n    \"\"\"支持 AI 联网自动挖掘或指定竞品 URL / 关键词，输出含市场调研依据的 ProductContext。\"\"\"\n\n    display_name = \"1. AI 联网选品与评估 (Sourcing)\"\n    description = \"默认先联网采集公开市场趋势再选品；关闭自动模式时直接解析指定商品名或竞品 URL。\"\n    icon = \"search\"\n    name = \"EcomSourcing\"\n\n    inputs = [\n        BoolInput(\n            name=\"auto_discover\",\n            display_name=\"启用 AI 联网自动挖掘选品\",\n            value=True,\n        ),\n        MessageTextInput(\n            name=\"source_input\",\n            display_name=\"赛道方向 / 商品名或竞品链接\",\n            info=\"自动模式填写聚焦赛道（留空则全品类发掘）；手动模式或输入 URL 时直接解析指定商品\",\n            value=\"\",\n        ),\n        FloatInput(\n            name=\"estimated_cost_usd\",\n            display_name=\"参考采购成本 (USD)\",\n            value=8.5,\n        ),\n        BoolInput(\n            name=\"use_store_memory\",\n            display_name=\"启用店群去重与历史记忆\",\n            info=\"自动读取已存在商品防止重复选同款，并注入店群选品偏好\",\n            value=True,\n            advanced=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        raw_input = str(self.source_input or \"\").strip()\n        is_url = raw_input.startswith((\"http://\", \"https://\"))\n        use_mem = bool(self.use_store_memory)\n        video_hint: dict = {}\n\n        if bool(self.auto_discover) and not is_url:\n            pack = discover_trending_products(\n                niche=raw_input,\n                count=1,\n                include_meta=True,\n                use_store_memory=use_mem,\n            )\n            candidates = list(pack.get(\"items\") or [])\n            cand = candidates[0] if candidates else None\n            evidences = list(pack.get(\"market_evidences\") or [])\n            research_mode = pack.get(\"research_mode\") or \"offline_fallback\"\n            if cand:\n                video_hint = {\n                    \"recommended_video_size\": cand.get(\"recommended_video_size\", \"768P\"),\n                    \"video_roi_reason\": cand.get(\"video_roi_reason\", \"\"),\n                }\n            target_title = cand[\"title\"] if cand else (raw_input or \"极简桌面氛围灯\")\n            cost_val = float((cand or {}).get(\"estimated_cost_usd\") or self.estimated_cost_usd)\n            ctx = run_sourcing_step(\n                source_input=target_title,\n                estimated_cost_usd=cost_val,\n                market_evidences=evidences,\n                research_mode=research_mode,\n                prefilled_candidate=cand,\n                use_store_memory=use_mem,\n            )\n        else:\n            ctx = run_sourcing_step(\n                source_input=raw_input or \"极简无线磁吸桌面灯\",\n                estimated_cost_usd=float(self.estimated_cost_usd),\n                use_store_memory=use_mem,\n            )\n\n        out_payload = ctx.model_dump()\n        if video_hint:\n            out_payload[\"_video_llm_hint\"] = video_hint\n        self.status = (\n            f\"选品完成 ({ctx.sourcing.research_mode}) | {ctx.raw_title} | \"\n            f\"评分: {ctx.sourcing.score} | 毛利: {ctx.sourcing.estimated_margin_pct}%\"\n        )\n        return Data(data=out_payload)\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -36,7 +57,7 @@
                 "show": true,
                 "name": "estimated_cost_usd",
                 "value": 8.5,
-                "display_name": "预估采购成本 (USD)",
+                "display_name": "参考采购成本 (USD)",
                 "advanced": false,
                 "api_editable": false,
                 "dynamic": false,
@@ -58,27 +79,48 @@
                 "placeholder": "",
                 "show": true,
                 "name": "source_input",
-                "value": "Minimalist Portable Espresso Maker for Camping",
-                "display_name": "竞品链接或商品描述",
+                "value": "",
+                "display_name": "赛道方向 / 商品名或竞品链接",
                 "advanced": false,
                 "api_editable": false,
                 "input_types": [
                   "Message"
                 ],
                 "dynamic": false,
-                "info": "支持输入 Shopify 竞品 URL 或中文/英文商品关键词描述",
+                "info": "自动模式填写聚焦赛道（留空则全品类发掘）；手动模式或输入 URL 时直接解析指定商品",
                 "title_case": false,
                 "track_in_telemetry": false,
                 "type": "str",
                 "_input_type": "MessageTextInput"
+              },
+              "use_store_memory": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "use_store_memory",
+                "value": true,
+                "display_name": "启用店群去重与历史记忆",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "自动读取已存在商品防止重复选同款，并注入店群选品偏好",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
               }
             },
-            "description": "抓取商品信息并由 DeepSeek 评估卖点、预估毛利与侵权风险。",
+            "description": "默认先联网采集公开市场趋势再选品；关闭自动模式时直接解析指定商品名或竞品 URL。",
             "icon": "search",
             "base_classes": [
               "JSON"
             ],
-            "display_name": "1. AI 选品评估 (Sourcing)",
+            "display_name": "1. AI 联网选品与评估 (Sourcing)",
             "documentation": "",
             "minimized": false,
             "custom_fields": {},
@@ -110,23 +152,23 @@
             "tool_mode": false
           },
           "type": "EcomSourcing",
-          "id": "EcomSourcingComponent-xxE3d"
+          "id": "EcomSourcingComponent-UlBzy"
         },
-        "id": "EcomSourcingComponent-xxE3d",
+        "id": "EcomSourcingComponent-UlBzy",
         "type": "genericNode",
         "position": {
-          "x": 80,
-          "y": 220
+          "x": 60,
+          "y": 200
         },
         "positionAbsolute": {
-          "x": 80,
-          "y": 220
+          "x": 60,
+          "y": 200
         },
         "selected": false,
         "dragging": false,
         "measured": {
           "width": 320,
-          "height": 380
+          "height": 420
         }
       },
       {
@@ -160,26 +202,7 @@
                 "type": "other",
                 "_input_type": "JSONInput"
               },
-              "code": {
-                "type": "code",
-                "required": true,
-                "placeholder": "",
-                "list": false,
-                "show": true,
-                "multiline": true,
-                "value": "\"\"\"Langflow 节点 4：Shopify 自动上架适配器。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_publish_step\n\n\nclass EcomShopifyPublishComponent(Component):\n    \"\"\"将审核通过的商品与素材推送至 Shopify 独立站（草稿或立即上架）。\"\"\"\n\n    display_name = \"4. Shopify 上架 (Publish)\"\n    description = \"调用 Shopify Admin API 创建商品并返回前后台直达链接。\"\n    icon = \"shopping-bag\"\n    name = \"EcomShopifyPublish\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        BoolInput(\n            name=\"publish_immediately\",\n            display_name=\"是否立即正式上架（否则存为草稿）\",\n            value=False,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        ctx = ProductContext.model_validate(self.in_product_ctx.data)\n        ctx = run_publish_step(ctx, publish_immediately=bool(self.publish_immediately))\n        self.status = f\"上架成功 | ID: {ctx.shopify_product_id} | 总成本: ${ctx.total_cost_usd}\"\n        return Data(data=ctx.model_dump())\n",
-                "fileTypes": [],
-                "file_path": "",
-                "password": false,
-                "name": "code",
-                "advanced": true,
-                "api_editable": false,
-                "dynamic": true,
-                "info": "",
-                "load_from_db": false,
-                "title_case": false
-              },
-              "publish_immediately": {
+              "auto_localize": {
                 "tool_mode": false,
                 "trace_as_metadata": true,
                 "list": false,
@@ -188,9 +211,9 @@
                 "required": false,
                 "placeholder": "",
                 "show": true,
-                "name": "publish_immediately",
-                "value": false,
-                "display_name": "是否立即正式上架（否则存为草稿）",
+                "name": "auto_localize",
+                "value": true,
+                "display_name": "自动生成德语 / 日语多语种 (DE/JA)",
                 "advanced": false,
                 "api_editable": false,
                 "dynamic": false,
@@ -199,94 +222,6 @@
                 "track_in_telemetry": true,
                 "type": "bool",
                 "_input_type": "BoolInput"
-              }
-            },
-            "description": "调用 Shopify Admin API 创建商品并返回前后台直达链接。",
-            "icon": "shopping-bag",
-            "base_classes": [
-              "JSON"
-            ],
-            "display_name": "4. Shopify 上架 (Publish)",
-            "documentation": "",
-            "minimized": false,
-            "custom_fields": {},
-            "output_types": [],
-            "pinned": false,
-            "conditional_paths": [],
-            "frozen": false,
-            "outputs": [
-              {
-                "types": [
-                  "JSON"
-                ],
-                "selected": "JSON",
-                "name": "out_product_ctx",
-                "display_name": "ProductContext",
-                "method": "run_node",
-                "value": "__UNDEFINED__",
-                "cache": true,
-                "allows_loop": false,
-                "group_outputs": false,
-                "tool_mode": true
-              }
-            ],
-            "field_order": [],
-            "beta": false,
-            "legacy": false,
-            "edited": false,
-            "metadata": {},
-            "tool_mode": false
-          },
-          "type": "EcomShopifyPublish",
-          "id": "EcomShopifyPublishComponent-razXL"
-        },
-        "id": "EcomShopifyPublishComponent-razXL",
-        "type": "genericNode",
-        "position": {
-          "x": 1460,
-          "y": 220
-        },
-        "positionAbsolute": {
-          "x": 1460,
-          "y": 220
-        },
-        "selected": false,
-        "dragging": false,
-        "measured": {
-          "width": 320,
-          "height": 380
-        }
-      },
-      {
-        "data": {
-          "node": {
-            "template": {
-              "_type": "Component",
-              "in_product_ctx": {
-                "tool_mode": false,
-                "trace_as_metadata": true,
-                "list": false,
-                "list_add_label": "Add More",
-                "trace_as_input": true,
-                "override_skip": false,
-                "required": false,
-                "placeholder": "",
-                "show": true,
-                "name": "in_product_ctx",
-                "value": "",
-                "display_name": "ProductContext",
-                "advanced": false,
-                "api_editable": false,
-                "input_types": [
-                  "Data",
-                  "JSON"
-                ],
-                "dynamic": false,
-                "info": "",
-                "title_case": false,
-                "track_in_telemetry": false,
-                "type": "other",
-                "_input_type": "JSONInput"
               },
               "code": {
                 "type": "code",
@@ -295,7 +230,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "\"\"\"Langflow 节点 3：AI 图生视频（支持开关跳过）与人工审核卡点说明。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import DataInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_video_step\n\n\nclass EcomVideoComponent(Component):\n    \"\"\"按配置决定是否生成商品展示短视频，并将商品推入待人工审核队列。\"\"\"\n\n    display_name = \"3. AI 短视频 (Video)\"\n    description = \"根据 ENABLE_VIDEO_GEN 开关生成短视频，默认低成本跳过。\"\n    icon = \"video\"\n    name = \"EcomVideo\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        ctx = ProductContext.model_validate(self.in_product_ctx.data)\n        ctx = run_video_step(ctx)\n        self.status = f\"状态: {ctx.status} | 累计成本: ${ctx.total_cost_usd}\"\n        return Data(data=ctx.model_dump())\n",
+                "value": "\"\"\"Langflow 节点 2：AI 文案多语种与商品主图（支持参考图以图生图）。\"\"\"\n\nfrom pathlib import Path\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, IntInput, MessageTextInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import resolve_ref_local_path, run_creative_step, run_localize_step\n\n\nclass EcomCreativeComponent(Component):\n    \"\"\"基于选品上下文生成英文及多语种 Listing（DE/JA），并并发产出场景主图（支持参考图重绘）。\"\"\"\n\n    display_name = \"2. AI 文案多语与主图 (Creative)\"\n    description = \"生成合规英文及多语种文案，并调用星河生图网关输出多张商业主图（可选参考图以图生图）。\"\n    icon = \"image\"\n    name = \"EcomCreative\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        IntInput(name=\"image_count\", display_name=\"生成候选图数量\", value=2),\n        BoolInput(\n            name=\"auto_localize\",\n            display_name=\"自动生成德语 / 日语多语种 (DE/JA)\",\n            value=True,\n        ),\n        BoolInput(\n            name=\"consistent_series_from_first_image\",\n            display_name=\"以图 #1 为母版生成同款套图 (Img2Img)\",\n            info=\"多图时先出图 #1 定型，再以其为参考图以图生图换视角，确保多图属同一商品\",\n            value=True,\n        ),\n        BoolInput(\n            name=\"use_store_memory\",\n            display_name=\"注入店群记忆约束\",\n            value=True,\n            advanced=True,\n        ),\n        MessageTextInput(\n            name=\"custom_image_prompt\",\n            display_name=\"自定义生图提示词（可选）\",\n            value=\"\",\n            advanced=True,\n        ),\n        MessageTextInput(\n            name=\"reference_image_path\",\n            display_name=\"参考效果图路径（可选 · 以图生图）\",\n            info=\"支持传入 /media/... 相对路径或本机图片绝对路径\",\n            value=\"\",\n            advanced=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        raw_in = dict(self.in_product_ctx.data or {})\n        video_hint = raw_in.get(\"_video_llm_hint\")\n        ctx = ProductContext.model_validate(raw_in)\n\n        custom_prompt = str(self.custom_image_prompt or \"\").strip() or None\n        raw_ref = str(self.reference_image_path or \"\").strip()\n        ref_path: str | None = None\n        if raw_ref:\n            if raw_ref.startswith(\"/media/\"):\n                ref_path = resolve_ref_local_path(raw_ref)\n            elif Path(raw_ref).is_file():\n                ref_path = raw_ref\n\n        ctx = run_creative_step(\n            ctx,\n            image_count=int(self.image_count),\n            custom_image_prompt=custom_prompt,\n            reference_image_path=ref_path,\n            consistent_series_from_first_image=bool(self.consistent_series_from_first_image),\n            use_store_memory=bool(self.use_store_memory),\n        )\n        if bool(self.auto_localize):\n            ctx = run_localize_step(ctx, [\"de\", \"ja\"])\n\n        out_payload = ctx.model_dump()\n        if video_hint:\n            out_payload[\"_video_llm_hint\"] = video_hint\n        self.status = (\n            f\"产出 {len(ctx.generated_assets)} 份素材 | \"\n            f\"多语: {list(ctx.localized_listings.keys()) or ['en']} | 累计成本: ${ctx.total_cost_usd}\"\n        )\n        return Data(data=out_payload)\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -306,113 +241,27 @@
                 "info": "",
                 "load_from_db": false,
                 "title_case": false
-              }
-            },
-            "description": "根据 ENABLE_VIDEO_GEN 开关生成短视频，默认低成本跳过。",
-            "icon": "video",
-            "base_classes": [
-              "JSON"
-            ],
-            "display_name": "3. AI 短视频 (Video)",
-            "documentation": "",
-            "minimized": false,
-            "custom_fields": {},
-            "output_types": [],
-            "pinned": false,
-            "conditional_paths": [],
-            "frozen": false,
-            "outputs": [
-              {
-                "types": [
-                  "JSON"
-                ],
-                "selected": "JSON",
-                "name": "out_product_ctx",
-                "display_name": "ProductContext",
-                "method": "run_node",
-                "value": "__UNDEFINED__",
-                "cache": true,
-                "allows_loop": false,
-                "group_outputs": false,
-                "tool_mode": true
-              }
-            ],
-            "field_order": [],
-            "beta": false,
-            "legacy": false,
-            "edited": false,
-            "metadata": {},
-            "tool_mode": false
-          },
-          "type": "EcomVideo",
-          "id": "EcomVideoComponent--FT0Y"
-        },
-        "id": "EcomVideoComponent--FT0Y",
-        "type": "genericNode",
-        "position": {
-          "x": 1000,
-          "y": 220
-        },
-        "positionAbsolute": {
-          "x": 1000,
-          "y": 220
-        },
-        "selected": false,
-        "dragging": false,
-        "measured": {
-          "width": 320,
-          "height": 380
-        }
-      },
-      {
-        "data": {
-          "node": {
-            "template": {
-              "_type": "Component",
-              "in_product_ctx": {
+              },
+              "consistent_series_from_first_image": {
                 "tool_mode": false,
                 "trace_as_metadata": true,
                 "list": false,
                 "list_add_label": "Add More",
-                "trace_as_input": true,
                 "override_skip": false,
                 "required": false,
                 "placeholder": "",
                 "show": true,
-                "name": "in_product_ctx",
-                "value": "",
-                "display_name": "ProductContext",
+                "name": "consistent_series_from_first_image",
+                "value": true,
+                "display_name": "以图 #1 为母版生成同款套图 (Img2Img)",
                 "advanced": false,
                 "api_editable": false,
-                "input_types": [
-                  "Data",
-                  "JSON"
-                ],
                 "dynamic": false,
-                "info": "",
+                "info": "多图时先出图 #1 定型，再以其为参考图以图生图换视角，确保多图属同一商品",
                 "title_case": false,
-                "track_in_telemetry": false,
-                "type": "other",
-                "_input_type": "JSONInput"
-              },
-              "code": {
-                "type": "code",
-                "required": true,
-                "placeholder": "",
-                "list": false,
-                "show": true,
-                "multiline": true,
-                "value": "\"\"\"Langflow 节点 2：AI 生图与英文 Listing 文案生成。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import DataInput, IntInput, MessageTextInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_creative_step\n\n\nclass EcomCreativeComponent(Component):\n    \"\"\"基于选品上下文，生成英文 Listing 文案与多张商品场景图。\"\"\"\n\n    display_name = \"2. AI 生图与文案 (Creative)\"\n    description = \"调用 DeepSeek 生成英文 Listing，并调用生图模型输出候选场景图。\"\n    icon = \"image\"\n    name = \"EcomCreative\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        IntInput(name=\"image_count\", display_name=\"生成候选图数量\", value=2),\n        MessageTextInput(\n            name=\"custom_image_prompt\",\n            display_name=\"自定义生图提示词（可选）\",\n            value=\"\",\n            advanced=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        ctx = ProductContext.model_validate(self.in_product_ctx.data)\n        custom_prompt = self.custom_image_prompt.strip() or None\n        ctx = run_creative_step(ctx, image_count=int(self.image_count), custom_image_prompt=custom_prompt)\n        self.status = f\"生成 {len(ctx.generated_assets)} 张素材 | 累计成本: ${ctx.total_cost_usd}\"\n        return Data(data=ctx.model_dump())\n",
-                "fileTypes": [],
-                "file_path": "",
-                "password": false,
-                "name": "code",
-                "advanced": true,
-                "api_editable": false,
-                "dynamic": true,
-                "info": "",
-                "load_from_db": false,
-                "title_case": false
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
               },
               "custom_image_prompt": {
                 "tool_mode": false,
@@ -460,14 +309,61 @@
                 "track_in_telemetry": true,
                 "type": "int",
                 "_input_type": "IntInput"
+              },
+              "reference_image_path": {
+                "tool_mode": false,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "reference_image_path",
+                "value": "",
+                "display_name": "参考效果图路径（可选 · 以图生图）",
+                "advanced": true,
+                "api_editable": false,
+                "input_types": [
+                  "Message"
+                ],
+                "dynamic": false,
+                "info": "支持传入 /media/... 相对路径或本机图片绝对路径",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "MessageTextInput"
+              },
+              "use_store_memory": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "use_store_memory",
+                "value": true,
+                "display_name": "注入店群记忆约束",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
               }
             },
-            "description": "调用 DeepSeek 生成英文 Listing，并调用生图模型输出候选场景图。",
+            "description": "生成合规英文及多语种文案，并调用星河生图网关输出多张商业主图（可选参考图以图生图）。",
             "icon": "image",
             "base_classes": [
               "JSON"
             ],
-            "display_name": "2. AI 生图与文案 (Creative)",
+            "display_name": "2. AI 文案多语与主图 (Creative)",
             "documentation": "",
             "minimized": false,
             "custom_fields": {},
@@ -499,34 +395,763 @@
             "tool_mode": false
           },
           "type": "EcomCreative",
-          "id": "EcomCreativeComponent-6gdaA"
+          "id": "EcomCreativeComponent-GfJ6j"
         },
-        "id": "EcomCreativeComponent-6gdaA",
+        "id": "EcomCreativeComponent-GfJ6j",
         "type": "genericNode",
         "position": {
-          "x": 540,
-          "y": 220
+          "x": 480,
+          "y": 200
         },
         "positionAbsolute": {
-          "x": 540,
-          "y": 220
+          "x": 480,
+          "y": 200
         },
         "selected": false,
         "dragging": false,
         "measured": {
           "width": 320,
-          "height": 380
+          "height": 420
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "in_product_ctx": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "in_product_ctx",
+                "value": "",
+                "display_name": "ProductContext",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "budget_limit_cny": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "budget_limit_cny",
+                "value": 0.5,
+                "display_name": "单品视频预算上限 (¥ CNY)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "float",
+                "_input_type": "FloatInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "\"\"\"Langflow 节点 3：AI 短视频 ROI 智能决策与图生视频 I2V 预算护栏生成。\"\"\"\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, FloatInput, MessageTextInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.cost_tracker import EcomLedger\nfrom ecom_core.market_research import decide_video_plan\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_video_step\n\n\nclass EcomVideoComponent(Component):\n    \"\"\"由大脑按评分、毛利与单品预算硬上限自动抉择 768P/2K/跳过，并默认锁定商品主图为首帧生成视频。\"\"\"\n\n    display_name = \"3. AI 视频 ROI 决策与生成 (Video)\"\n    description = \"自动评估 768P(¥0.09) 与 2K(¥0.22) 投放性价比并锁定主图首帧生成商品一致视频。\"\n    icon = \"video\"\n    name = \"EcomVideo\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        DropdownInput(\n            name=\"video_policy\",\n            display_name=\"视频清晰度策略\",\n            options=[\"auto\", \"768P\", \"2K\", \"skip\"],\n            value=\"auto\",\n        ),\n        FloatInput(\n            name=\"budget_limit_cny\",\n            display_name=\"单品视频预算上限 (¥ CNY)\",\n            value=0.50,\n        ),\n        BoolInput(\n            name=\"use_generated_image_as_first_frame\",\n            display_name=\"锁定上游主图为首帧 (图生视频 I2V)\",\n            info=\"开启后自动以上游已采纳主图作为首帧生成视频，确保商品外观完全一致\",\n            value=True,\n        ),\n        BoolInput(\n            name=\"refine_prompt_with_brain\",\n            display_name=\"大脑结合主图上下文精修运镜词\",\n            info=\"结合视觉身份证、Listing 卖点与已锁定主图自动优化英文 I2V 运镜词\",\n            value=True,\n        ),\n        MessageTextInput(\n            name=\"source_image_asset_id\",\n            display_name=\"指定首帧主图 ID（留空自动取已采纳主图）\",\n            value=\"\",\n            advanced=True,\n        ),\n        DropdownInput(\n            name=\"video_ratio\",\n            display_name=\"画面比例\",\n            options=[\"adaptive\", \"16:9\", \"9:16\", \"1:1\", \"4:3\", \"3:4\"],\n            value=\"adaptive\",\n            advanced=True,\n        ),\n        MessageTextInput(\n            name=\"custom_video_prompt\",\n            display_name=\"自定义视频运镜词（可选）\",\n            value=\"\",\n            advanced=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        raw_in = dict(self.in_product_ctx.data or {})\n        llm_hint = raw_in.get(\"_video_llm_hint\")\n        ctx = ProductContext.model_validate(raw_in)\n\n        plan = decide_video_plan(\n            ctx.sourcing,\n            video_policy=str(self.video_policy or \"auto\"),\n            budget_limit_cny=float(self.budget_limit_cny),\n            llm_hint=llm_hint if isinstance(llm_hint, dict) else None,\n        )\n        ctx.sourcing.video_decision = plan\n        EcomLedger().save_product(ctx)\n\n        if plan.action == \"generate\":\n            custom_vid = str(self.custom_video_prompt or \"\").strip() or None\n            use_i2v = bool(self.use_generated_image_as_first_frame)\n            pref_aid = str(self.source_image_asset_id or \"\").strip() or None\n            raw_ratio = str(self.video_ratio or plan.ratio or \"\").strip()\n            effective_ratio = None if raw_ratio.lower() in {\"adaptive\", \"auto\", \"\"} else raw_ratio\n            prev_vid_cnt = sum(1 for a in ctx.generated_assets if a.asset_type == \"video\")\n            ctx = run_video_step(\n                ctx,\n                force=True,\n                custom_video_prompt=custom_vid,\n                video_size=plan.size,\n                video_ratio=effective_ratio,\n                source_image_asset_id=pref_aid,\n                use_first_frame=use_i2v,\n                refine_prompt_with_brain=bool(self.refine_prompt_with_brain),\n                use_store_memory=True,\n            )\n            vid_assets = [a for a in ctx.generated_assets if a.asset_type == \"video\"]\n            newest_vid = vid_assets[-1] if len(vid_assets) > prev_vid_cnt else None\n            mode_label = \"图生视频\" if (newest_vid and newest_vid.generation_mode == \"i2v_first_frame\") or use_i2v else \"文生视频\"\n            if newest_vid and newest_vid.source_asset_id:\n                mode_label += f\"[首帧:{newest_vid.source_asset_id}]\"\n            tag = f\"{mode_label} {plan.size} (¥{plan.estimated_cost_cny:.2f})\"\n            if plan.budget_capped:\n                tag += \" [预算降档]\"\n        else:\n            tag = \"已跳过视频\"\n\n        out_payload = ctx.model_dump()\n        self.status = f\"{tag} | 状态: {ctx.status} | 累计成本: ${ctx.total_cost_usd}\"\n        return Data(data=out_payload)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "custom_video_prompt": {
+                "tool_mode": false,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "custom_video_prompt",
+                "value": "",
+                "display_name": "自定义视频运镜词（可选）",
+                "advanced": true,
+                "api_editable": false,
+                "input_types": [
+                  "Message"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "MessageTextInput"
+              },
+              "refine_prompt_with_brain": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "refine_prompt_with_brain",
+                "value": true,
+                "display_name": "大脑结合主图上下文精修运镜词",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "结合视觉身份证、Listing 卖点与已锁定主图自动优化英文 I2V 运镜词",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              },
+              "source_image_asset_id": {
+                "tool_mode": false,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "source_image_asset_id",
+                "value": "",
+                "display_name": "指定首帧主图 ID（留空自动取已采纳主图）",
+                "advanced": true,
+                "api_editable": false,
+                "input_types": [
+                  "Message"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "MessageTextInput"
+              },
+              "use_generated_image_as_first_frame": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "use_generated_image_as_first_frame",
+                "value": true,
+                "display_name": "锁定上游主图为首帧 (图生视频 I2V)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "开启后自动以上游已采纳主图作为首帧生成视频，确保商品外观完全一致",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              },
+              "video_policy": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "auto",
+                  "768P",
+                  "2K",
+                  "skip"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "video_policy",
+                "value": "auto",
+                "display_name": "视频清晰度策略",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              },
+              "video_ratio": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "adaptive",
+                  "16:9",
+                  "9:16",
+                  "1:1",
+                  "4:3",
+                  "3:4"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "video_ratio",
+                "value": "adaptive",
+                "display_name": "画面比例",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              }
+            },
+            "description": "自动评估 768P(¥0.09) 与 2K(¥0.22) 投放性价比并锁定主图首帧生成商品一致视频。",
+            "icon": "video",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "3. AI 视频 ROI 决策与生成 (Video)",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "out_product_ctx",
+                "display_name": "ProductContext",
+                "method": "run_node",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "EcomVideo",
+          "id": "EcomVideoComponent-Qw2-z"
+        },
+        "id": "EcomVideoComponent-Qw2-z",
+        "type": "genericNode",
+        "position": {
+          "x": 900,
+          "y": 200
+        },
+        "positionAbsolute": {
+          "x": 900,
+          "y": 200
+        },
+        "selected": false,
+        "dragging": false,
+        "measured": {
+          "width": 320,
+          "height": 420
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "in_product_ctx": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "in_product_ctx",
+                "value": "",
+                "display_name": "ProductContext",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "\"\"\"Langflow 节点 4：人工审核门禁与打回定向返工（支持参考图以图生图）。\"\"\"\n\nimport io\nfrom pathlib import Path\nimport uuid\nfrom typing import Literal\n\nfrom langflow.custom import Component\nfrom langflow.io import DataInput, DropdownInput, MessageTextInput, Output\nfrom langflow.schema import Data\nfrom PIL import Image\n\nfrom ecom_core.config import get_settings\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_rework_step\n\n\ndef _stage_local_reference_image(raw_ref: str) -> str:\n    \"\"\"将 /media/... 路径透传，或安全校验并将本机参考图片落盘至媒体存储 _refs 目录。\"\"\"\n    cleaned = (raw_ref or \"\").strip()\n    if not cleaned:\n        return \"\"\n    if cleaned.startswith(\"/media/\"):\n        return cleaned\n    src = Path(cleaned)\n    if not src.is_file():\n        raise ValueError(f\"参考图路径不存在：{cleaned}\")\n\n    raw_bytes = src.read_bytes()\n    with Image.open(io.BytesIO(raw_bytes)) as im_check:\n        fmt = (im_check.format or \"\").upper()\n        im_check.verify()\n    if fmt not in {\"PNG\", \"JPEG\", \"WEBP\"}:\n        raise ValueError(f\"参考图仅支持 PNG/JPEG/WEBP，当前为 {fmt}\")\n\n    ext = \".jpg\" if fmt == \"JPEG\" else (\".webp\" if fmt == \"WEBP\" else \".png\")\n    target_dir = Path(get_settings().media_storage_dir).resolve() / \"_refs\"\n    target_dir.mkdir(parents=True, exist_ok=True)\n    fname = f\"ref_{uuid.uuid4().hex[:10]}{ext}\"\n    (target_dir / fname).write_bytes(raw_bytes)\n    return f\"/media/_refs/{fname}\"\n\n\nclass EcomReviewReworkComponent(Component):\n    \"\"\"编排人类审稿门禁：等待审核(wait_for_review)、带图/带意见打回返工(rework)、或确认放行(approve)。\"\"\"\n\n    display_name = \"4. 人工审核门禁与打回返工 (Review & Rework)\"\n    description = \"控制商品是否允许进入上架节点；支持填写打回意见与粘贴/指定参考图触发 AI 定向返工。\"\n    icon = \"shield-check\"\n    name = \"EcomReviewRework\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        DropdownInput(\n            name=\"review_action\",\n            display_name=\"审核动作\",\n            options=[\"wait_for_review\", \"rework\", \"approve\"],\n            value=\"wait_for_review\",\n        ),\n        MessageTextInput(\n            name=\"feedback_text\",\n            display_name=\"打回修改意见（rework 模式）\",\n            value=\"\",\n        ),\n        MessageTextInput(\n            name=\"reference_image\",\n            display_name=\"打回参考图（/media/ 路径或本机图片路径）\",\n            value=\"\",\n            advanced=True,\n        ),\n        DropdownInput(\n            name=\"rework_target\",\n            display_name=\"返工范围（auto=大脑自动判别）\",\n            options=[\"auto\", \"copy\", \"image\", \"video\"],\n            value=\"auto\",\n            advanced=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        raw_in = dict(self.in_product_ctx.data or {})\n        ctx = ProductContext.model_validate(raw_in)\n        action = str(self.review_action or \"wait_for_review\").strip()\n\n        if action == \"approve\":\n            out_payload = ctx.model_dump()\n            out_payload[\"_review_approved\"] = True\n            self.status = f\"审核已放行 | 商品: {ctx.product_id} | 合规: {ctx.sourcing.compliance_status}\"\n            return Data(data=out_payload)\n\n        if action == \"rework\":\n            ref_url = _stage_local_reference_image(str(self.reference_image or \"\"))\n            raw_tgt = self.rework_target\n            explicit_targets: list[Literal[\"copy\", \"image\", \"video\"]] | None = None\n            if isinstance(raw_tgt, (list, tuple)):\n                cand_list = [str(x).strip() for x in raw_tgt if str(x).strip() in {\"copy\", \"image\", \"video\"}]\n                if cand_list:\n                    explicit_targets = cand_list  # type: ignore[assignment]\n            else:\n                target_opt = str(raw_tgt or \"auto\").strip()\n                if \",\" in target_opt:\n                    cand_list = [x.strip() for x in target_opt.split(\",\") if x.strip() in {\"copy\", \"image\", \"video\"}]\n                    if cand_list:\n                        explicit_targets = cand_list  # type: ignore[assignment]\n                elif target_opt in {\"copy\", \"image\", \"video\"}:\n                    explicit_targets = [target_opt]  # type: ignore[list-item]\n            ctx = run_rework_step(\n                ctx,\n                feedback_text=str(self.feedback_text or \"\"),\n                reference_image_url=ref_url,\n                explicit_targets=explicit_targets,\n            )\n            out_payload = ctx.model_dump()\n            out_payload[\"_review_approved\"] = False\n            latest_rw = ctx.rework_history[-1] if ctx.rework_history else None\n            targets_str = \"/\".join(latest_rw.routed_targets) if latest_rw else \"\"\n            self.status = (\n                f\"返工完成(第{len(ctx.rework_history)}轮: {targets_str}) -> 待复审 | \"\n                f\"资产数: {len(ctx.generated_assets)}\"\n            )\n            return Data(data=out_payload)\n\n        out_payload = ctx.model_dump()\n        out_payload[\"_review_approved\"] = False\n        audit_url = f\"/?page=review&product_id={ctx.product_id}\"\n        out_payload[\"_audit_url\"] = audit_url\n        self.status = f\"等待审核台验收 ({ctx.status}) | 直达: {audit_url}\"\n        return Data(data=out_payload)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "feedback_text": {
+                "tool_mode": false,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "feedback_text",
+                "value": "",
+                "display_name": "打回修改意见（rework 模式）",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Message"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "MessageTextInput"
+              },
+              "reference_image": {
+                "tool_mode": false,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "reference_image",
+                "value": "",
+                "display_name": "打回参考图（/media/ 路径或本机图片路径）",
+                "advanced": true,
+                "api_editable": false,
+                "input_types": [
+                  "Message"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "MessageTextInput"
+              },
+              "review_action": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "wait_for_review",
+                  "rework",
+                  "approve"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "review_action",
+                "value": "wait_for_review",
+                "display_name": "审核动作",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              },
+              "rework_target": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "auto",
+                  "copy",
+                  "image",
+                  "video"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "rework_target",
+                "value": "auto",
+                "display_name": "返工范围（auto=大脑自动判别）",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              }
+            },
+            "description": "控制商品是否允许进入上架节点；支持填写打回意见与粘贴/指定参考图触发 AI 定向返工。",
+            "icon": "shield-check",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "4. 人工审核门禁与打回返工 (Review & Rework)",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "out_product_ctx",
+                "display_name": "ProductContext",
+                "method": "run_node",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "EcomReviewRework",
+          "id": "EcomReviewReworkComponent-wBycm"
+        },
+        "id": "EcomReviewReworkComponent-wBycm",
+        "type": "genericNode",
+        "position": {
+          "x": 1320,
+          "y": 200
+        },
+        "positionAbsolute": {
+          "x": 1320,
+          "y": 200
+        },
+        "selected": false,
+        "dragging": false,
+        "measured": {
+          "width": 320,
+          "height": 420
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "in_product_ctx": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "in_product_ctx",
+                "value": "",
+                "display_name": "ProductContext",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "channel": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "self_hosted",
+                  "shopify"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "channel",
+                "value": "self_hosted",
+                "display_name": "发布渠道",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "\"\"\"Langflow 节点 5：双渠道合规上架与自研 ERP 库存/SKU 同步。\"\"\"\n\nfrom typing import Literal\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, Output\nfrom langflow.schema import Data\n\nfrom ecom_core.erp_service import ErpService\nfrom ecom_core.models import ProductContext\nfrom ecom_core.pipeline import run_publish_step\n\n\nclass EcomShopifyPublishComponent(Component):\n    \"\"\"支持自研独立站(self_hosted)与 Shopify 双渠道合规上架，并同步初始化自研 ERP 库存 SKU。\"\"\"\n\n    display_name = \"5. 双渠道合规上架与 ERP 同步 (Publish & ERP)\"\n    description = \"校验人工放行门禁与合规红灯，发布至自研独立站或 Shopify 并写入 ERP 实时库存。\"\n    icon = \"shopping-bag\"\n    name = \"EcomShopifyPublish\"\n\n    inputs = [\n        DataInput(name=\"in_product_ctx\", display_name=\"ProductContext\"),\n        DropdownInput(\n            name=\"channel\",\n            display_name=\"发布渠道\",\n            options=[\"self_hosted\", \"shopify\"],\n            value=\"self_hosted\",\n        ),\n        BoolInput(\n            name=\"publish_immediately\",\n            display_name=\"是否立即正式上架（否则存为草稿）\",\n            value=False,\n        ),\n        BoolInput(\n            name=\"require_review_approval\",\n            display_name=\"正式上架前强制校验人工放行\",\n            value=True,\n            advanced=True,\n        ),\n        BoolInput(\n            name=\"sync_erp_inventory\",\n            display_name=\"同步初始化自研 ERP SKU 与库存\",\n            value=True,\n        ),\n    ]\n\n    outputs = [\n        Output(display_name=\"ProductContext\", name=\"out_product_ctx\", method=\"run_node\"),\n    ]\n\n    def run_node(self) -> Data:\n        raw_in = dict(self.in_product_ctx.data or {})\n        approved_flag = raw_in.get(\"_review_approved\", True)\n        ctx = ProductContext.model_validate(raw_in)\n\n        pub_now = bool(self.publish_immediately)\n        if bool(self.require_review_approval) and approved_flag is False:\n            erp_tag = \"\"\n            if bool(self.sync_erp_inventory):\n                inv = ErpService().ensure_inventory_for_product(ctx)\n                erp_tag = f\" | 预生成 ERP SKU: {inv['sku']}\"\n            self.status = f\"等待审核台裁决（保持 {ctx.status}）{erp_tag}\"\n            return Data(data=ctx.model_dump())\n\n        ch_raw = str(self.channel or \"self_hosted\").strip()\n        channel_val: Literal[\"self_hosted\", \"shopify\"] = \"shopify\" if ch_raw == \"shopify\" else \"self_hosted\"\n        ctx = run_publish_step(ctx, publish_immediately=pub_now, channel=channel_val)\n\n        erp_tag = \"\"\n        if bool(self.sync_erp_inventory):\n            inv = ErpService().ensure_inventory_for_product(ctx)\n            erp_tag = f\" | ERP SKU: {inv['sku']} (库存 {inv['stock_qty']})\"\n\n        label = \"正式上架\" if ctx.status == \"published\" else \"已存草稿\"\n        self.status = f\"{label} ({channel_val}) | {ctx.shopify_storefront_url or ctx.shopify_product_id}{erp_tag}\"\n        return Data(data=ctx.model_dump())\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "publish_immediately": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "publish_immediately",
+                "value": false,
+                "display_name": "是否立即正式上架（否则存为草稿）",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              },
+              "require_review_approval": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "require_review_approval",
+                "value": true,
+                "display_name": "正式上架前强制校验人工放行",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              },
+              "sync_erp_inventory": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "sync_erp_inventory",
+                "value": true,
+                "display_name": "同步初始化自研 ERP SKU 与库存",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              }
+            },
+            "description": "校验人工放行门禁与合规红灯，发布至自研独立站或 Shopify 并写入 ERP 实时库存。",
+            "icon": "shopping-bag",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "5. 双渠道合规上架与 ERP 同步 (Publish & ERP)",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "out_product_ctx",
+                "display_name": "ProductContext",
+                "method": "run_node",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "EcomShopifyPublish",
+          "id": "EcomShopifyPublishComponent-PqPxg"
+        },
+        "id": "EcomShopifyPublishComponent-PqPxg",
+        "type": "genericNode",
+        "position": {
+          "x": 1740,
+          "y": 200
+        },
+        "positionAbsolute": {
+          "x": 1740,
+          "y": 200
+        },
+        "selected": false,
+        "dragging": false,
+        "measured": {
+          "width": 320,
+          "height": 420
         }
       }
     ],
     "edges": [
       {
-        "source": "EcomVideoComponent--FT0Y",
-        "target": "EcomShopifyPublishComponent-razXL",
+        "source": "EcomReviewReworkComponent-wBycm",
+        "target": "EcomShopifyPublishComponent-PqPxg",
+        "data": {
+          "sourceHandle": {
+            "dataType": "EcomReviewRework",
+            "id": "EcomReviewReworkComponent-wBycm",
+            "name": "out_product_ctx",
+            "output_types": [
+              "JSON"
+            ]
+          },
+          "targetHandle": {
+            "fieldName": "in_product_ctx",
+            "id": "EcomShopifyPublishComponent-PqPxg",
+            "inputTypes": [
+              "Data",
+              "JSON"
+            ],
+            "type": "other"
+          }
+        },
+        "sourceHandle": "{œdataTypeœ: œEcomReviewReworkœ, œidœ: œEcomReviewReworkComponent-wBycmœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomShopifyPublishComponent-PqPxgœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomReviewReworkComponent-wBycm{œdataTypeœ:œEcomReviewReworkœ,œidœ:œEcomReviewReworkComponent-wBycmœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomShopifyPublishComponent-PqPxg{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomShopifyPublishComponent-PqPxgœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "animated": false,
+        "selected": false,
+        "className": ""
+      },
+      {
+        "source": "EcomVideoComponent-Qw2-z",
+        "target": "EcomReviewReworkComponent-wBycm",
         "data": {
           "sourceHandle": {
             "dataType": "EcomVideo",
-            "id": "EcomVideoComponent--FT0Y",
+            "id": "EcomVideoComponent-Qw2-z",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -534,7 +1159,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomShopifyPublishComponent-razXL",
+            "id": "EcomReviewReworkComponent-wBycm",
             "inputTypes": [
               "Data",
               "JSON"
@@ -542,20 +1167,20 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomVideoœ, œidœ: œEcomVideoComponent--FT0Yœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomShopifyPublishComponent-razXLœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomVideoComponent--FT0Y{œdataTypeœ:œEcomVideoœ,œidœ:œEcomVideoComponent--FT0Yœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomShopifyPublishComponent-razXL{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomShopifyPublishComponent-razXLœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomVideoœ, œidœ: œEcomVideoComponent-Qw2-zœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomReviewReworkComponent-wBycmœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomVideoComponent-Qw2-z{œdataTypeœ:œEcomVideoœ,œidœ:œEcomVideoComponent-Qw2-zœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomReviewReworkComponent-wBycm{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomReviewReworkComponent-wBycmœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       },
       {
-        "source": "EcomCreativeComponent-6gdaA",
-        "target": "EcomVideoComponent--FT0Y",
+        "source": "EcomCreativeComponent-GfJ6j",
+        "target": "EcomVideoComponent-Qw2-z",
         "data": {
           "sourceHandle": {
             "dataType": "EcomCreative",
-            "id": "EcomCreativeComponent-6gdaA",
+            "id": "EcomCreativeComponent-GfJ6j",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -563,7 +1188,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomVideoComponent--FT0Y",
+            "id": "EcomVideoComponent-Qw2-z",
             "inputTypes": [
               "Data",
               "JSON"
@@ -571,20 +1196,20 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomCreativeœ, œidœ: œEcomCreativeComponent-6gdaAœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomVideoComponent--FT0Yœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomCreativeComponent-6gdaA{œdataTypeœ:œEcomCreativeœ,œidœ:œEcomCreativeComponent-6gdaAœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomVideoComponent--FT0Y{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomVideoComponent--FT0Yœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomCreativeœ, œidœ: œEcomCreativeComponent-GfJ6jœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomVideoComponent-Qw2-zœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomCreativeComponent-GfJ6j{œdataTypeœ:œEcomCreativeœ,œidœ:œEcomCreativeComponent-GfJ6jœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomVideoComponent-Qw2-z{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomVideoComponent-Qw2-zœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       },
       {
-        "source": "EcomSourcingComponent-xxE3d",
-        "target": "EcomCreativeComponent-6gdaA",
+        "source": "EcomSourcingComponent-UlBzy",
+        "target": "EcomCreativeComponent-GfJ6j",
         "data": {
           "sourceHandle": {
             "dataType": "EcomSourcing",
-            "id": "EcomSourcingComponent-xxE3d",
+            "id": "EcomSourcingComponent-UlBzy",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -592,7 +1217,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomCreativeComponent-6gdaA",
+            "id": "EcomCreativeComponent-GfJ6j",
             "inputTypes": [
               "Data",
               "JSON"
@@ -600,23 +1225,23 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomSourcingœ, œidœ: œEcomSourcingComponent-xxE3dœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomCreativeComponent-6gdaAœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomSourcingComponent-xxE3d{œdataTypeœ:œEcomSourcingœ,œidœ:œEcomSourcingComponent-xxE3dœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomCreativeComponent-6gdaA{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomCreativeComponent-6gdaAœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomSourcingœ, œidœ: œEcomSourcingComponent-UlBzyœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomCreativeComponent-GfJ6jœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomSourcingComponent-UlBzy{œdataTypeœ:œEcomSourcingœ,œidœ:œEcomSourcingComponent-UlBzyœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomCreativeComponent-GfJ6j{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomCreativeComponent-GfJ6jœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       }
     ],
     "viewport": {
-      "x": 40,
+      "x": 20,
       "y": 60,
-      "zoom": 0.78
+      "zoom": 0.64
     }
   },
   "is_component": false,
   "name": "跨境电商 AI 全链路工作流",
-  "description": "选品评估 -> 英文文案与场景生图 -> 短视频 -> Shopify 上架",
+  "description": "AI 联网选品 -> 多语与主图(图生图) -> 视频 ROI 决策 -> 审核门禁/打回返工 -> 双渠道合规上架与 ERP 同步",
   "id": "e0a1f001-0000-4000-8000-000000000001",
   "endpoint_name": "ecom-full-pipeline"
 }
