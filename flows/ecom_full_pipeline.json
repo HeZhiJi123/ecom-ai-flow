@@ -152,9 +152,9 @@
             "tool_mode": false
           },
           "type": "EcomSourcing",
-          "id": "EcomSourcingComponent-BNqiA"
+          "id": "EcomSourcingComponent-c72w4"
         },
-        "id": "EcomSourcingComponent-BNqiA",
+        "id": "EcomSourcingComponent-c72w4",
         "type": "genericNode",
         "position": {
           "x": 60,
@@ -395,9 +395,9 @@
             "tool_mode": false
           },
           "type": "EcomCreative",
-          "id": "EcomCreativeComponent-qFhRF"
+          "id": "EcomCreativeComponent-M-9If"
         },
-        "id": "EcomCreativeComponent-qFhRF",
+        "id": "EcomCreativeComponent-M-9If",
         "type": "genericNode",
         "position": {
           "x": 480,
@@ -679,9 +679,9 @@
             "tool_mode": false
           },
           "type": "EcomVideo",
-          "id": "EcomVideoComponent-NjkYp"
+          "id": "EcomVideoComponent-3z2AP"
         },
-        "id": "EcomVideoComponent-NjkYp",
+        "id": "EcomVideoComponent-3z2AP",
         "type": "genericNode",
         "position": {
           "x": 900,
@@ -897,9 +897,9 @@
             "tool_mode": false
           },
           "type": "EcomReviewRework",
-          "id": "EcomReviewReworkComponent-eOFYY"
+          "id": "EcomReviewReworkComponent-nPCx2"
         },
-        "id": "EcomReviewReworkComponent-eOFYY",
+        "id": "EcomReviewReworkComponent-nPCx2",
         "type": "genericNode",
         "position": {
           "x": 1320,
@@ -1095,9 +1095,9 @@
             "tool_mode": false
           },
           "type": "EcomShopifyPublish",
-          "id": "EcomShopifyPublishComponent-Qb4BB"
+          "id": "EcomShopifyPublishComponent-eQKFD"
         },
-        "id": "EcomShopifyPublishComponent-Qb4BB",
+        "id": "EcomShopifyPublishComponent-eQKFD",
         "type": "genericNode",
         "position": {
           "x": 1740,
@@ -1117,12 +1117,12 @@
     ],
     "edges": [
       {
-        "source": "EcomReviewReworkComponent-eOFYY",
-        "target": "EcomShopifyPublishComponent-Qb4BB",
+        "source": "EcomReviewReworkComponent-nPCx2",
+        "target": "EcomShopifyPublishComponent-eQKFD",
         "data": {
           "sourceHandle": {
             "dataType": "EcomReviewRework",
-            "id": "EcomReviewReworkComponent-eOFYY",
+            "id": "EcomReviewReworkComponent-nPCx2",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -1130,7 +1130,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomShopifyPublishComponent-Qb4BB",
+            "id": "EcomShopifyPublishComponent-eQKFD",
             "inputTypes": [
               "Data",
               "JSON"
@@ -1138,20 +1138,20 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomReviewReworkœ, œidœ: œEcomReviewReworkComponent-eOFYYœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomShopifyPublishComponent-Qb4BBœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomReviewReworkComponent-eOFYY{œdataTypeœ:œEcomReviewReworkœ,œidœ:œEcomReviewReworkComponent-eOFYYœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomShopifyPublishComponent-Qb4BB{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomShopifyPublishComponent-Qb4BBœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomReviewReworkœ, œidœ: œEcomReviewReworkComponent-nPCx2œ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomShopifyPublishComponent-eQKFDœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomReviewReworkComponent-nPCx2{œdataTypeœ:œEcomReviewReworkœ,œidœ:œEcomReviewReworkComponent-nPCx2œ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomShopifyPublishComponent-eQKFD{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomShopifyPublishComponent-eQKFDœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       },
       {
-        "source": "EcomVideoComponent-NjkYp",
-        "target": "EcomReviewReworkComponent-eOFYY",
+        "source": "EcomVideoComponent-3z2AP",
+        "target": "EcomReviewReworkComponent-nPCx2",
         "data": {
           "sourceHandle": {
             "dataType": "EcomVideo",
-            "id": "EcomVideoComponent-NjkYp",
+            "id": "EcomVideoComponent-3z2AP",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -1159,7 +1159,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomReviewReworkComponent-eOFYY",
+            "id": "EcomReviewReworkComponent-nPCx2",
             "inputTypes": [
               "Data",
               "JSON"
@@ -1167,20 +1167,20 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomVideoœ, œidœ: œEcomVideoComponent-NjkYpœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomReviewReworkComponent-eOFYYœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomVideoComponent-NjkYp{œdataTypeœ:œEcomVideoœ,œidœ:œEcomVideoComponent-NjkYpœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomReviewReworkComponent-eOFYY{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomReviewReworkComponent-eOFYYœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomVideoœ, œidœ: œEcomVideoComponent-3z2APœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomReviewReworkComponent-nPCx2œ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomVideoComponent-3z2AP{œdataTypeœ:œEcomVideoœ,œidœ:œEcomVideoComponent-3z2APœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomReviewReworkComponent-nPCx2{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomReviewReworkComponent-nPCx2œ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       },
       {
-        "source": "EcomCreativeComponent-qFhRF",
-        "target": "EcomVideoComponent-NjkYp",
+        "source": "EcomCreativeComponent-M-9If",
+        "target": "EcomVideoComponent-3z2AP",
         "data": {
           "sourceHandle": {
             "dataType": "EcomCreative",
-            "id": "EcomCreativeComponent-qFhRF",
+            "id": "EcomCreativeComponent-M-9If",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -1188,7 +1188,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomVideoComponent-NjkYp",
+            "id": "EcomVideoComponent-3z2AP",
             "inputTypes": [
               "Data",
               "JSON"
@@ -1196,20 +1196,20 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomCreativeœ, œidœ: œEcomCreativeComponent-qFhRFœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomVideoComponent-NjkYpœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomCreativeComponent-qFhRF{œdataTypeœ:œEcomCreativeœ,œidœ:œEcomCreativeComponent-qFhRFœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomVideoComponent-NjkYp{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomVideoComponent-NjkYpœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomCreativeœ, œidœ: œEcomCreativeComponent-M-9Ifœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomVideoComponent-3z2APœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomCreativeComponent-M-9If{œdataTypeœ:œEcomCreativeœ,œidœ:œEcomCreativeComponent-M-9Ifœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomVideoComponent-3z2AP{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomVideoComponent-3z2APœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""
       },
       {
-        "source": "EcomSourcingComponent-BNqiA",
-        "target": "EcomCreativeComponent-qFhRF",
+        "source": "EcomSourcingComponent-c72w4",
+        "target": "EcomCreativeComponent-M-9If",
         "data": {
           "sourceHandle": {
             "dataType": "EcomSourcing",
-            "id": "EcomSourcingComponent-BNqiA",
+            "id": "EcomSourcingComponent-c72w4",
             "name": "out_product_ctx",
             "output_types": [
               "JSON"
@@ -1217,7 +1217,7 @@
           },
           "targetHandle": {
             "fieldName": "in_product_ctx",
-            "id": "EcomCreativeComponent-qFhRF",
+            "id": "EcomCreativeComponent-M-9If",
             "inputTypes": [
               "Data",
               "JSON"
@@ -1225,9 +1225,9 @@
             "type": "other"
           }
         },
-        "sourceHandle": "{œdataTypeœ: œEcomSourcingœ, œidœ: œEcomSourcingComponent-BNqiAœ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
-        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomCreativeComponent-qFhRFœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
-        "id": "reactflow__edge-EcomSourcingComponent-BNqiA{œdataTypeœ:œEcomSourcingœ,œidœ:œEcomSourcingComponent-BNqiAœ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomCreativeComponent-qFhRF{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomCreativeComponent-qFhRFœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
+        "sourceHandle": "{œdataTypeœ: œEcomSourcingœ, œidœ: œEcomSourcingComponent-c72w4œ, œnameœ: œout_product_ctxœ, œoutput_typesœ: [œJSONœ]}",
+        "targetHandle": "{œfieldNameœ: œin_product_ctxœ, œidœ: œEcomCreativeComponent-M-9Ifœ, œinputTypesœ: [œDataœ, œJSONœ], œtypeœ: œotherœ}",
+        "id": "reactflow__edge-EcomSourcingComponent-c72w4{œdataTypeœ:œEcomSourcingœ,œidœ:œEcomSourcingComponent-c72w4œ,œnameœ:œout_product_ctxœ,œoutput_typesœ:[œJSONœ]}-EcomCreativeComponent-M-9If{œfieldNameœ:œin_product_ctxœ,œidœ:œEcomCreativeComponent-M-9Ifœ,œinputTypesœ:[œDataœ,œJSONœ],œtypeœ:œotherœ}",
         "animated": false,
         "selected": false,
         "className": ""

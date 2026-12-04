@@ -10,7 +10,7 @@ from typing import Any, Callable, Literal
 from ecom_core.commerce_rules import evaluate_product_compliance
 from ecom_core.config import get_settings
 from ecom_core.cost_tracker import EcomLedger
-from ecom_core.market_research import decide_video_plan, scrape_competitor_url, search_market_trends
+from ecom_core.market_research import scrape_competitor_url, search_market_trends
 from ecom_core.memory_service import (
     StoreMemoryService,
     append_review_constraint,

@@ -1,6 +1,5 @@
 """第 5 套 TDD 验证：AI 全自动联网选品可视化、大脑视频 ROI 决策、打回返工闭环与参考图以图生图。"""
 
-import gc
 import io
 import os
 from pathlib import Path

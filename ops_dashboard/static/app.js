@@ -1052,17 +1052,12 @@ async function suggestCreatePrompts() {
       autoGrow(vidEl, 64, 180);
       updateCharCount('createVidCharCount', vidEl.value);
     }
-    showToast('已由大模型填充英文生图与视频导演词', 'ok');
+    showToast('已生成提示词', 'ok');
   } catch (err) {
     showToast(err.message, 'err');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'AI 自动生成图/视频词'; }
+    if (btn) { btn.disabled = false; btn.textContent = 'AI 生成提示词'; }
   }
-}
-
-function fillExample(text, cost) {
-  document.getElementById('sourceInput').value = text;
-  document.getElementById('costInput').value = cost;
 }
 
 function autoGrow(el, minH = 80, maxH = 220) {

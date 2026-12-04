@@ -1,6 +1,5 @@
 """专项验证：生视频首帧锚定（I2V）、Token01 素材上传、返工智能路由、DAG 透传与前端首帧选择器契约。"""
 
-import io
 import json
 import os
 from pathlib import Path
