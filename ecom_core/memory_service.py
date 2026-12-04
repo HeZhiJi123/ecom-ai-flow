@@ -57,7 +57,7 @@ def append_review_constraint(ctx: ProductContext, feedback_text: str) -> None:
 
 
 def format_visual_brief_text(brief: VisualBrief) -> str:
-    """将结构化 VisualBrief 渲染为高密度单段英文/双语上下文，供文案/生图/视频节点复用。"""
+    """将结构化 VisualBrief 渲染为高密度单段中文视觉上下文，供文案/生图/视频节点复用。"""
     parts: list[str] = []
     if brief.product_form:
         parts.append(f"外观造型={brief.product_form}")

@@ -215,20 +215,20 @@ def _build_responses_img2img_payload(
 
 
 def _extract_ref_style_hint(ref_path: Path) -> str:
-    """用 Pillow 提取参考图尺寸构图与色温亮度特征，作为跨网关兜底提示增强。"""
+    """用 Pillow 提取参考图尺寸构图与色温亮度特征，作为跨网关简体中文兜底提示增强。"""
     try:
         with Image.open(ref_path) as im:
             w, h = im.size
-            aspect = "landscape" if w > h * 1.1 else ("portrait" if h > w * 1.1 else "square")
+            aspect = "横构图" if w > h * 1.1 else ("竖构图" if h > w * 1.1 else "方形构图")
             rgb = im.convert("RGB").resize((24, 24))
             pixels = list(rgb.getdata())
             r_avg = sum(p[0] for p in pixels) / max(len(pixels), 1)
             g_avg = sum(p[1] for p in pixels) / max(len(pixels), 1)
             b_avg = sum(p[2] for p in pixels) / max(len(pixels), 1)
             luma = 0.299 * r_avg + 0.587 * g_avg + 0.114 * b_avg
-            tone = "warm" if r_avg >= b_avg + 10 else ("cool" if b_avg >= r_avg + 10 else "neutral")
-            light = "bright" if luma >= 145 else ("moody dark" if luma <= 90 else "balanced lighting")
-            return f"{w}x{h} ({aspect}), {tone} {light} aesthetic"
+            tone = "暖色调" if r_avg >= b_avg + 10 else ("冷色调" if b_avg >= r_avg + 10 else "中性色调")
+            light = "明亮采光" if luma >= 145 else ("暗调氛围光" if luma <= 90 else "柔和均衡光线")
+            return f"{w}x{h} {aspect}，{tone}{light}质感"
     except Exception:
         return ""
 
@@ -260,16 +260,17 @@ def generate_product_images(
             ref_mime = "image/webp"
         ref_hint = _extract_ref_style_hint(ref_file)
 
+    ref_desc = f"（{ref_hint}）" if ref_hint else ""
     effective_prompt = (prompt or "").strip() or (
-        f"Commercial studio product photography matching the composition, lighting and subject of reference image ({ref_hint}), 8k, no text"
+        f"商业影棚产品摄影，高度贴合参考图的商品主体造型、构图与光影质感{ref_desc}，高清细节，无文字无水印"
         if ref_file
-        else (ctx.raw_title or "Minimalist studio product photography")
+        else (ctx.raw_title or "极简商业影棚商品主图摄影，自然光影，无文字水印")
     )
 
     assets: list[GeneratedAsset] = []
 
     if not settings.is_image_live:
-        stored_prompt = f"[Img2Img Ref] {effective_prompt}" if ref_file else effective_prompt
+        stored_prompt = effective_prompt
         for i in range(count):
             item_start = time.perf_counter()
             asset_id = f"img_{uuid.uuid4().hex[:8]}"
@@ -386,7 +387,7 @@ def generate_product_images(
                 img_bytes, img_url = _request_responses_api(effective_prompt, with_ref=True)
             if img_bytes is None and not img_url:
                 fallback_prompt = (
-                    f"{effective_prompt}. Style and composition matching reference image ({ref_hint})"
+                    f"{effective_prompt}；画面构图与光影氛围贴合参考图特征（{ref_hint}）"
                     if ref_hint
                     else effective_prompt
                 )
@@ -417,7 +418,7 @@ def generate_product_images(
             asset_type="image",
             local_path=str(file_path),
             preview_url=f"/media/{ctx.product_id}/{asset_id}.png",
-            prompt_used=f"[Img2Img Ref] {effective_prompt}" if ref_file else effective_prompt,
+            prompt_used=effective_prompt,
             adopted=True,
             model_used=settings.image_model,
             duration_ms=int((time.perf_counter() - item_start) * 1000),
@@ -630,14 +631,25 @@ def upload_media_to_video_gateway(local_path: str | Path) -> str:
 
 
 def _build_i2v_motion_prompt(prompt: str) -> str:
-    """在发往模型的请求体内叠加首帧主体保真约束（不污染存储的原始提示词）。"""
+    """在发往模型的请求体内叠加首帧主体保真中文约束（不污染存储的原始提示词）。"""
     cleaned = (prompt or "").strip()
     low = cleaned.lower()
-    if any(k in low for k in ("first frame", "keep the exact product", "anchor image", "from the reference image")):
+    if any(
+        k in low
+        for k in (
+            "严格保持首帧",
+            "以首帧商品为准",
+            "首帧商品造型",
+            "first frame",
+            "keep the exact product",
+            "anchor image",
+            "from the reference image",
+        )
+    ):
         return cleaned
     return (
-        "Keep the exact product shape, silhouette, material, texture, and setting from the first frame unchanged; "
-        f"animate only with smooth cinematic camera motion and subtle natural light: {cleaned}"
+        "严格保持首帧画面中的商品造型、结构比例、材质纹理与环境背景不变，"
+        f"仅施加平稳电影级运镜与柔和自然光影动态：{cleaned}"
     )
 
 

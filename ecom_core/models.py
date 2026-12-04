@@ -101,8 +101,8 @@ class SourcingReport(BaseModel):
         default_factory=list, description="确定性词库命中的侵权或高危违禁词"
     )
     compliance_reason: str = Field(default="未发现明显侵权或违禁词风险", description="风险说明")
-    image_prompt: str = Field(default="", description="DeepSeek 生成的英文生图提示词")
-    video_prompt: str = Field(default="", description="DeepSeek 生成的英文电影级短视频运镜提示词")
+    image_prompt: str = Field(default="", description="大模型生成的中文生图提示词")
+    video_prompt: str = Field(default="", description="大模型生成的中文电影级短视频运镜提示词")
     market_evidences: list[MarketEvidence] = Field(default_factory=list, description="真实市场调研来源")
     research_mode: Literal["live_web", "url_scrape", "offline_fallback"] = Field(
         default="offline_fallback", description="调研信息采集模式"

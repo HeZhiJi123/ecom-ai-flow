@@ -132,7 +132,7 @@ def test_async_jobs_and_ui() -> None:
         prod = next(x for x in client.get("/api/products").json() if x["product_id"] == pid)
         assert len(prod["generated_assets"]) == 5
         last_prompt = prod["generated_assets"][-1]["prompt_used"]
-        assert "Additional adjustment:" in last_prompt and "北欧桌面" in last_prompt
+        assert "补充调整：" in last_prompt and "北欧桌面" in last_prompt and "Additional adjustment" not in last_prompt
 
         # 验证生视频自定义提示词、比例、清晰度透传（使用 monkeypatch，不发真实网络请求）
         captured_video_calls: list[dict] = []

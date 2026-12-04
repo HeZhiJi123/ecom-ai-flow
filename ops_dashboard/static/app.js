@@ -933,8 +933,8 @@ let discoverItems = [
     suggested_price_usd: 49.99,
     score: 93,
     trend_reason: '强视觉磁悬浮差异化，欧美家居送礼溢价充足',
-    image_prompt: 'Editorial luxury product photography of a minimalist walnut wood base magnetic levitating glowing moon lamp floating above a matte travertine bedside table in a sunlit Nordic bedroom, warm ambient glow, 8k, no text',
-    video_prompt: 'Slow cinematic macro push-in toward a walnut levitating moon lamp spinning gently in mid-air above a stone side table with warm ambient halo, 5-second luxury product commercial, no text',
+    image_prompt: '高定商业产品摄影，极简北美胡桃木底座磁吸悬浮发光月球台灯稳稳悬停于哑光米白洞石床头柜上方，背景为暮色下的现代北欧卧室，柔和暖光勾勒实木纹理，浅景深高清无文字无水印',
+    video_prompt: '5秒电影感微距慢速推进镜头，聚焦洞石边几上方缓缓自转的胡桃木磁吸悬浮月球台灯，暖色光晕在木纹表面轻柔扩散，画面高级干净无文字',
   },
   {
     title: '便携黄铜复古手压意式咖啡机',
@@ -942,8 +942,8 @@ let discoverItems = [
     suggested_price_usd: 54.99,
     score: 91,
     trend_reason: '露营+居家双场景，金属机械美学极易出爆款视频',
-    image_prompt: 'High-end commercial product photography of a matte black and brushed brass manual lever espresso maker pulling rich golden crema into a double-wall glass cup on a sunlit oak counter, rising steam, 8k, no text',
-    video_prompt: 'Smooth cinematic close-up orbit around a matte black and brushed brass manual espresso maker as rich golden crema pours steadily with gentle steam in warm morning sunlight, no text',
+    image_prompt: '高端商业静物摄影，哑光黑与拉丝黄铜拼接复古手压意式咖啡机正萃取金黄浓密咖啡油脂注入双层玻璃杯，置于清晨阳光下的复古原木吧台，细密热气升腾，高清无文字无水印',
+    video_prompt: '5秒电影级近景平稳环绕镜头，展现哑光黑配黄铜手压咖啡机稳稳压出金黄咖啡油脂落入玻璃杯，晨光穿透缓缓升起的热气，质感高级无文字',
   },
   {
     title: '黑胡桃木三合一磁吸桌面充电座',
@@ -951,8 +951,8 @@ let discoverItems = [
     suggested_price_usd: 42.99,
     score: 89,
     trend_reason: '欧美桌搭刚需轻小件，高颜值易品牌化',
-    image_prompt: 'Minimalist Scandinavian desk setup product photography featuring a sculptural dark walnut wood and brushed aluminum 3-in-1 magnetic wireless charging stand on a warm felt desk mat, soft window light, 8k, no text',
-    video_prompt: 'Slow gliding cinematic tracking shot across a dark walnut and anodized aluminum magnetic charging stand with soft window light sweeping across chamfered edges, calm modern workspace, no text',
+    image_prompt: '极简北欧桌搭商业摄影，雕塑感深色黑胡桃木与拉丝铝合金三合一磁吸无线充电座摆放于暖灰羊毛毡桌垫，窗边柔和侧光勾勒斜切倒角与自然木纹，高清无文字无水印',
+    video_prompt: '5秒平稳电影感横移滑轨镜头，扫过黑胡桃木与阳极氧化铝合金磁吸充电座，温暖窗光缓缓流动过金属倒角与温润木纹，宁静桌面氛围无文字',
   },
 ];
 
@@ -1427,6 +1427,10 @@ function selectVideoSourceAsset(pid, assetId, useFirstFrame = true) {
   renderProductDetail(p, false);
 }
 
+function buildDefaultVideoPrompt(rawTitle) {
+  return `围绕${rawTitle || '该商品'}的5秒商业短视频，缓慢平稳推进并微幅环绕运镜，柔和自然影棚光影掠过主体材质细节，画面干净无文字无畸变`;
+}
+
 function animateFromImage(pid, assetId) {
   const p = allProducts.find(x => x.product_id === pid);
   if (!p) return;
@@ -1436,8 +1440,7 @@ function animateFromImage(pid, assetId) {
   d.videoSourceAssetId = String(assetId || '');
   if (!d.videoRatio) d.videoRatio = 'adaptive';
   if (!String(d.videoPrompt || '').trim()) {
-    d.videoPrompt = p.sourcing?.video_prompt
-      || `Smooth cinematic camera push-in around ${p.raw_title || 'the product'}, gentle natural lighting reflection, 5s commercial showcase, no text, no distortion`;
+    d.videoPrompt = p.sourcing?.video_prompt || buildDefaultVideoPrompt(p.raw_title);
   }
   saveDraftsToSession();
   renderProductDetail(p, false);
@@ -1636,7 +1639,7 @@ function fillDefaultPrompt(pid) {
   if (!p) return;
   const d = getComposerDraft(pid);
   const val = d.tab === 'video'
-    ? (p.sourcing?.video_prompt || `Smooth cinematic commercial product showcase of ${p.raw_title || ''}, slow camera orbit, soft studio lighting, no text`)
+    ? (p.sourcing?.video_prompt || buildDefaultVideoPrompt(p.raw_title))
     : (p.sourcing?.image_prompt || p.raw_title || '');
   setComposerPromptValue(pid, val);
 }

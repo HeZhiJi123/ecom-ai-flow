@@ -54,9 +54,11 @@ def test_video_payload_and_i2v_prompt_contract() -> None:
     )
     assert i2v_explicit["metadata"] == {"parameters": {"ratio": "9:16"}}
 
-    wrapped = gw_mod._build_i2v_motion_prompt("Slow push-in")
-    assert "first frame" in wrapped.lower()
+    wrapped = gw_mod._build_i2v_motion_prompt("慢速推进环绕大理石台灯")
+    assert "严格保持首帧" in wrapped
     assert gw_mod._build_i2v_motion_prompt(wrapped) == wrapped
+    compat_wrapped = "Keep the exact product from the first frame: slow push-in"
+    assert gw_mod._build_i2v_motion_prompt(compat_wrapped) == compat_wrapped
 
 
 def test_upload_media_gateway_fallback_and_cache() -> None:
@@ -101,7 +103,7 @@ def test_upload_media_gateway_fallback_and_cache() -> None:
 
 
 def test_anchor_selection_priority_and_rework_consistency() -> None:
-    """3/5. 校验锚点主图优先级，及『视频与图片不一致』打回精准只重拍视频且不污染英文词。"""
+    """3/5. 校验锚点主图优先级，及『视频与图片不一致』打回精准只重拍视频且不污染中文运镜词。"""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp = Path(tmpdir)
         img1 = _make_png(tmp / "img1.png", (180, 170, 160))
@@ -111,9 +113,9 @@ def test_anchor_selection_priority_and_rework_consistency() -> None:
         ctx = ProductContext(
             product_id="prod_i2v_1",
             run_id="run_i2v",
-            raw_title="Magnetic Levitation Marble Table Lamp",
+            raw_title="磁吸悬浮大理石台灯",
             sourcing=SourcingReport(
-                video_prompt="Slow cinematic push-in on the marble table lamp, gentle warm light, no text",
+                video_prompt="5秒电影感慢速推进并环绕大理石磁吸悬浮台灯，柔和暖光掠过石纹表面，无文字无畸变",
             ),
             generated_assets=[
                 GeneratedAsset(
@@ -203,7 +205,10 @@ def test_anchor_selection_priority_and_rework_consistency() -> None:
             assert captured[0]["source_asset_id"] == "img_adopted"
             assert captured[0]["use_first_frame"] is True
             assert "Reviewer refinement" not in captured[0]["prompt"]
+            assert "Additional adjustment" not in captured[0]["prompt"]
+            assert "Keep earlier constraints" not in captured[0]["prompt"]
             assert "不是一个东西" not in captured[0]["prompt"]
+            assert any("\u4e00" <= ch <= "\u9fff" for ch in captured[0]["prompt"])
             assert len([a for a in out_ctx.generated_assets if a.asset_type == "image"]) == 2
             vid_assets = [a for a in out_ctx.generated_assets if a.asset_type == "video"]
             assert vid_assets[-1].generation_mode == "i2v_first_frame"
@@ -346,8 +351,103 @@ def test_dag_pipeline_and_api_i2v_end_to_end() -> None:
                     os.environ[k] = v
 
 
+def test_chinese_native_prompts_end_to_end() -> None:
+    """5. 校验选品/发现/一键生成/套图/参考图微调/导演精修/打回返工全链路均使用纯净中文提示词。"""
+    prev_force = os.environ.get("ECOM_FORCE_MOCK")
+    prev_db = os.environ.get("ECOM_TEST_DB_PATH")
+    prev_media = os.environ.get("ECOM_TEST_MEDIA_DIR")
+
+    forbidden = (
+        "Editorial",
+        "High-end commercial",
+        "Additional adjustment",
+        "Reviewer refinement",
+        "Keep earlier constraints",
+        "[Img2Img Ref]",
+        "adhere strictly",
+        "store style guideline",
+        "Smooth cinematic",
+    )
+
+    def _assert_clean_zh(text: str, label: str) -> None:
+        assert text and any("\u4e00" <= ch <= "\u9fff" for ch in text), f"{label} 应包含简体中文: {text}"
+        for bad in forbidden:
+            assert bad not in text, f"{label} 不应含英文模板/脏串 {bad}: {text}"
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+        tmp = Path(tmpdir)
+        os.environ["ECOM_FORCE_MOCK"] = "true"
+        os.environ["ECOM_TEST_DB_PATH"] = str(tmp / "zh_prompts.db")
+        os.environ["ECOM_TEST_MEDIA_DIR"] = str(tmp / "zh_media")
+        set_offline_demo_mode(False)
+        try:
+            # 1) 爆品发掘 & 一键提示词建议
+            discovered = pipeline_mod.discover_trending_products("桌面美学好物", count=3, use_store_memory=False)
+            assert len(discovered) == 3
+            for idx, item in enumerate(discovered):
+                _assert_clean_zh(item["image_prompt"], f"discover[{idx}].image_prompt")
+                _assert_clean_zh(item["video_prompt"], f"discover[{idx}].video_prompt")
+                vb = item.get("visual_brief") or {}
+                _assert_clean_zh(vb.get("materials", ""), f"discover[{idx}].visual_brief.materials")
+
+            suggested = pipeline_mod.suggest_media_prompts("极简黑胡桃木氛围台灯")
+            _assert_clean_zh(suggested["image_prompt"], "suggest.image_prompt")
+            _assert_clean_zh(suggested["video_prompt"], "suggest.video_prompt")
+
+            # 2) 选品 -> 创意套图 -> 参考图重绘 -> 导演精修 -> 打回返工
+            ctx = pipeline_mod.run_sourcing_step("极简黑胡桃木氛围台灯", estimated_cost_usd=10.0, use_store_memory=False)
+            _assert_clean_zh(ctx.sourcing.image_prompt, "sourcing.image_prompt")
+            _assert_clean_zh(ctx.sourcing.video_prompt, "sourcing.video_prompt")
+            _assert_clean_zh(ctx.workflow_memory.visual_brief.materials, "sourcing.visual_brief.materials")
+
+            ctx = pipeline_mod.run_creative_step(ctx, image_count=2, consistent_series_from_first_image=True, use_store_memory=False)
+            imgs = [a for a in ctx.generated_assets if a.asset_type == "image"]
+            assert len(imgs) == 2
+            for idx, img in enumerate(imgs):
+                _assert_clean_zh(img.prompt_used, f"creative.img[{idx}]")
+
+            ref_file = _make_png(tmp / "zh_media" / "refs" / "ref_desk.png")
+            ctx = pipeline_mod.run_redraw_step(ctx, feedback_prompt="北欧浅橡木桌面柔和晨光", mode="append", count=1)
+            _assert_clean_zh(ctx.generated_assets[-1].prompt_used, "redraw.append")
+            assert "补充调整：" in ctx.generated_assets[-1].prompt_used
+
+            ctx = pipeline_mod.run_redraw_step(ctx, feedback_prompt="", mode="direct", count=1, reference_image_path=str(ref_file))
+            _assert_clean_zh(ctx.generated_assets[-1].prompt_used, "redraw.ref_empty")
+
+            refined_vp = pipeline_mod.refine_video_prompt_from_context(ctx, anchor_asset_id=imgs[0].asset_id, use_store_memory=False)
+            _assert_clean_zh(refined_vp, "refine_video_prompt")
+
+            ctx = pipeline_mod.run_rework_step(
+                ctx,
+                feedback_text="主图背景改浅色大理石",
+                reference_image_url="/media/refs/ref_desk.png",
+                explicit_targets=["image"],
+            )
+            _assert_clean_zh(ctx.generated_assets[-1].prompt_used, "rework.image_with_ref")
+            assert "保持参考图中的商品主体造型" in ctx.generated_assets[-1].prompt_used
+
+            ctx = pipeline_mod.run_rework_step(
+                ctx,
+                feedback_text="增加桌面绿植虚化层次",
+                explicit_targets=["image"],
+            )
+            _assert_clean_zh(ctx.generated_assets[-1].prompt_used, "rework.image_multi_round")
+            assert "同时保留此前约束：" in ctx.generated_assets[-1].prompt_used
+        finally:
+            for k, v in (
+                ("ECOM_FORCE_MOCK", prev_force),
+                ("ECOM_TEST_DB_PATH", prev_db),
+                ("ECOM_TEST_MEDIA_DIR", prev_media),
+            ):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_video_payload_and_i2v_prompt_contract()
     test_upload_media_gateway_fallback_and_cache()
     test_anchor_selection_priority_and_rework_consistency()
     test_dag_pipeline_and_api_i2v_end_to_end()
+    test_chinese_native_prompts_end_to_end()

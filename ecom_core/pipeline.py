@@ -86,24 +86,39 @@ def _fetch_product_from_url(url: str) -> dict[str, Any]:
     return scrape_competitor_url(url)
 
 
+def _default_video_prompt(title: str) -> str:
+    """生成兜底中文 5 秒商业短视频运镜提示词。"""
+    name = (title or "").strip() or "该商品"
+    return f"围绕{name}的5秒商业短视频，缓慢平稳推进并微幅环绕运镜，柔和自然光影掠过主体材质纹理，景深干净，无文字无水印无畸变"
+
+
+def _clean_prompt_noise(prompt: str) -> str:
+    """清理历史遗留的元说明与中英混杂拼接尾缀，保持提示词纯净。"""
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"[。\.;；\s]*(?:Reviewer refinement|Additional adjustment|Keep earlier constraints)\s*:.*$", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def _build_visual_brief_from_data(
     raw_brief: Any,
     raw_title: str,
     image_prompt: str = "",
     video_prompt: str = "",
 ) -> VisualBrief:
-    """将候选或 LLM 输出解析为完整 VisualBrief，缺省字段按商品词作确定性兜底。"""
+    """将候选或 LLM 输出解析为完整 VisualBrief，缺省字段按商品词作确定性中文兜底。"""
     src = raw_brief if isinstance(raw_brief, dict) else {}
     form = str(src.get("product_form") or "").strip() or raw_title
-    materials = str(src.get("materials") or "").strip() or (image_prompt[:64].strip() if image_prompt else "refined matte metal and natural tactile surface")
-    palette = str(src.get("color_palette") or "").strip() or "warm neutral wood, travertine beige and soft tungsten glow"
-    scene = str(src.get("scene_style") or "").strip() or "sunlit modern European minimalist tabletop with soft shadows"
-    motion = str(src.get("motion_cue") or "").strip() or (video_prompt[:80].strip() if video_prompt else "gentle ambient light drift and slow cinematic orbit")
+    materials = str(src.get("materials") or "").strip() or (image_prompt[:64].strip() if image_prompt else "细腻哑光金属与温润自然质感材质")
+    palette = str(src.get("color_palette") or "").strip() or "暖色原木、米白洞石与柔和暖光色系"
+    scene = str(src.get("scene_style") or "").strip() or "自然采光的现代简约桌面与柔和投影场景"
+    motion = str(src.get("motion_cue") or "").strip() or (video_prompt[:80].strip() if video_prompt else "柔和自然光影缓缓掠过主体表面与平稳推镜")
     forbidden_raw = src.get("forbidden_elements")
     if isinstance(forbidden_raw, list) and forbidden_raw:
         forbidden = [str(x).strip() for x in forbidden_raw if str(x).strip()][:6]
     else:
-        forbidden = ["watermark", "logo", "text", "clutter"]
+        forbidden = ["水印", "品牌标志", "文字", "杂乱背景"]
     return VisualBrief(
         product_form=form,
         materials=materials,
@@ -173,8 +188,8 @@ def run_sourcing_step(
             "高颜值极简外观，适配欧美桌面及家居生活美学场景",
             "轻小件低运费结构，独立站测试转化与复购空间充足",
         ])
-        img_p = str(prefilled_candidate.get("image_prompt") or f"Editorial commercial photography of {ctx.raw_title}, 8k, no text")
-        vid_p = str(prefilled_candidate.get("video_prompt") or f"Slow cinematic camera push-in around {ctx.raw_title}, no text")
+        img_p = str(prefilled_candidate.get("image_prompt") or f"{ctx.raw_title}商业静物主图摄影，自然柔和采光，精致材质细节，干净高级家居桌面场景，高清无文字无水印")
+        vid_p = str(prefilled_candidate.get("video_prompt") or _default_video_prompt(ctx.raw_title))
         ctx.sourcing = SourcingReport(
             score=int(prefilled_candidate.get("score") or 88),
             selling_points=selling_pts[:3],
@@ -214,10 +229,10 @@ def run_sourcing_step(
         '{"score": 0-100整数, "selling_points": [3条中文卖点], "target_audience": "目标人群", '
         '"suggested_price_usd": 建议售价数字, "compliance_status": "green|yellow|red", '
         '"compliance_reason": "合规/侵权风险简述", '
-        '"visual_brief": {"product_form": "英文或中英双语外观造型", "materials": "材质工艺", '
-        '"color_palette": "配色方案", "scene_style": "场景光影", "motion_cue": "适合5秒视频的物理动态", "forbidden_elements": ["watermark","text"]}, '
-        '"image_prompt": "用于AI生图的英文摄影级提示词，突出欧美家居/使用场景、材质细节与自然光影，严禁出现任何文字、logo或水印", '
-        '"video_prompt": "用于5秒商业短视频的英文电影运镜提示词，描述缓慢推近/环绕运镜、主体物理光影微动态与高定质感，画面干净无文字"}'
+        '"visual_brief": {"product_form": "中文外观造型描述", "materials": "核心材质与工艺", '
+        '"color_palette": "配色方案", "scene_style": "场景与光影风格", "motion_cue": "适合5秒短视频的物理微动态", "forbidden_elements": ["水印","文字"]}, '
+        '"image_prompt": "用于AI生图的中文商业摄影级提示词，具体描述主体造型、材质细节、欧美家居或使用场景、自然布光与构图，严禁出现任何文字、标志或水印，严禁夹杂英文句子", '
+        '"video_prompt": "用于5秒商业短视频的中文电影运镜提示词，描述缓慢推近或环绕运镜、主体物理光影微动态与高级质感，画面干净无文字，严禁夹杂英文句子"}'
     )
     user_prompt = (
         f"商品标题：{ctx.raw_title}\n"
@@ -235,19 +250,19 @@ def run_sourcing_step(
         "compliance_reason": "未检测到知名品牌商标词或高危禁售类目词",
         "visual_brief": {
             "product_form": ctx.raw_title,
-            "materials": "matte brushed aluminum and warm natural oak accents",
-            "color_palette": "warm oak, soft charcoal and neutral travertine beige",
-            "scene_style": "sunlit minimalist European living room tabletop",
-            "motion_cue": "slow push-in with natural morning light gliding across matte surfaces",
-            "forbidden_elements": ["watermark", "logo", "text", "clutter"],
+            "materials": "细腻哑光金属与温润天然木质拼接工艺",
+            "color_palette": "暖色胡桃木、柔和炭黑与米白洞石色系",
+            "scene_style": "自然采光的现代简约欧美客厅原木桌面",
+            "motion_cue": "镜头平稳慢速推进，清晨自然光缓缓掠过哑光表面与纹理",
+            "forbidden_elements": ["水印", "品牌标志", "文字", "杂乱背景"],
         },
         "image_prompt": (
-            f"Editorial commercial product photography of {ctx.raw_title}, placed on a warm minimalist oak table "
-            "in a sunlit modern European living room, crisp material texture, soft natural shadows, 8k, no text, no watermark"
+            f"{ctx.raw_title}商业产品静物摄影，置于沐浴柔和晨光的现代简约欧美客厅暖色橡木桌面，"
+            "表面材质纹理清晰锐利，自然柔和投影与浅景深构图，高定杂志质感，画面干净无文字无水印"
         ),
         "video_prompt": (
-            f"Slow cinematic camera push-in and subtle 30-degree orbit around {ctx.raw_title} on a warm oak tabletop, "
-            "golden hour sunlight drifting across fine surface textures, shallow depth of field, clean commercial showcase, no text"
+            f"围绕暖色橡木桌面上的{ctx.raw_title}展开5秒电影感慢速推近与30度平缓环绕镜头，"
+            "金色晨光缓缓掠过精致材质表面，浅景深虚化背景，高级商业广告质感，画面干净无文字无畸变"
         ),
     }
 
@@ -296,9 +311,9 @@ def run_sourcing_step(
 
 
 _SERIES_CAMERA_VARIATIONS = (
-    "45-degree close-up detail shot highlighting tactile material craftsmanship and soft warm edge lighting, keep the exact same product design and color from the reference image",
-    "wide Scandinavian interior tabletop lifestyle scene showing scale and calm ambience, keep the exact same product shape and finish from the reference image",
-    "minimalist studio side-lit editorial composition with crisp clean shadow, keep the exact same product unchanged from the reference image",
+    "45度近景细节特写，突出材质工艺与柔和暖色轮廓光，严格保持参考图中商品造型、结构与配色完全一致，无文字水印",
+    "宽视角现代简约家居桌面生活场景，展示真实比例与宁静氛围，严格保持参考图中商品造型与表面质感完全一致，无文字水印",
+    "极简影棚侧光杂志构图，投影利落干净，严格保持参考图中商品主体外观与细节完全一致，无文字水印",
 )
 
 
@@ -400,15 +415,15 @@ def run_creative_step(
     anchor_prompt = base_prompt
     extra_cues: list[str] = []
     if ctx.workflow_memory.visual_brief.forbidden_elements:
-        extra_cues.append("avoid " + ", ".join(ctx.workflow_memory.visual_brief.forbidden_elements[:4]))
+        extra_cues.append("画面严禁出现：" + "、".join(ctx.workflow_memory.visual_brief.forbidden_elements[:4]))
     if ctx.workflow_memory.review_constraints:
-        extra_cues.append("adhere strictly to editorial requirements: " + "; ".join(ctx.workflow_memory.review_constraints[-2:]))
+        extra_cues.append("严格遵循审稿要求：" + "；".join(ctx.workflow_memory.review_constraints[-2:]))
     if img_rules:
-        extra_cues.append("store style guideline: " + "; ".join(img_rules[:3]))
+        extra_cues.append("店群视觉偏好：" + "；".join(img_rules[:3]))
     elif img_mem_ctx:
-        extra_cues.append("clean aesthetic consistency")
+        extra_cues.append("保持干净统一的高级商业视觉风格")
     if extra_cues:
-        anchor_prompt = f"{base_prompt}. {'. '.join(extra_cues)}"
+        anchor_prompt = f"{base_prompt}。{'；'.join(extra_cues)}"
 
     effective_init_ref = reference_image_path
     if not effective_init_ref and ctx.original_images:
@@ -438,7 +453,7 @@ def run_creative_step(
         anchor_local_ref = _resolve_existing_asset_path(anchor_asset.local_path, anchor_asset.preview_url)
         for v_idx in range(1, total_cnt):
             angle_cue = _SERIES_CAMERA_VARIATIONS[(v_idx - 1) % len(_SERIES_CAMERA_VARIATIONS)]
-            var_prompt = f"{base_prompt}. {angle_cue}"
+            var_prompt = f"{base_prompt}。{angle_cue}"
             cur_done = v_idx + 1
             var_list, cost_var = generate_product_images(
                 ctx,
@@ -514,7 +529,7 @@ def run_redraw_step(
     if reference_image_path and not cleaned:
         prompt_to_use = ""
     elif mode == "append":
-        prompt_to_use = f"{base_prompt}. Additional adjustment: {cleaned}" if cleaned else base_prompt
+        prompt_to_use = f"{base_prompt}；补充调整：{cleaned}" if cleaned else base_prompt
     else:
         prompt_to_use = cleaned or base_prompt
     img_count = max(1, min(int(count), 4))
@@ -594,16 +609,13 @@ def refine_video_prompt_from_context(
     anchor_asset_id: str = "",
     use_store_memory: bool = True,
 ) -> str:
-    """节点 3 上下文导演：融合调研洞察、视觉身份证、Listing 卖点、审稿约束与锁定主图，精修 I2V 运镜词。"""
-    base_vp = (
-        (ctx.sourcing.video_prompt or "").strip()
-        or f"Smooth cinematic commercial product showcase of {ctx.raw_title}, slow camera orbit, soft studio lighting, no text"
-    )
+    """节点 3 上下文导演：融合调研洞察、视觉身份证、Listing 卖点、审稿约束与锁定主图，精修中文 I2V 运镜词。"""
+    base_vp = _clean_prompt_noise(ctx.sourcing.video_prompt or "") or _default_video_prompt(ctx.raw_title)
     brief = ctx.workflow_memory.visual_brief
     vis_summary = format_visual_brief_text(brief)
     takeaways = " | ".join(ctx.workflow_memory.research_takeaways[:3])
     top_bullets = " ; ".join(ctx.listing.bullet_points[:2]) if ctx.listing.bullet_points else ""
-    constraints = " ; ".join(ctx.workflow_memory.review_constraints)
+    constraints = "；".join(ctx.workflow_memory.review_constraints)
     vid_mem_ctx, vid_rules = StoreMemoryService().build_prompt_context("video") if use_store_memory else ("", [])
     for r_txt in vid_rules:
         if r_txt not in ctx.workflow_memory.applied_store_rules:
@@ -611,18 +623,17 @@ def refine_video_prompt_from_context(
 
     if brief.materials or brief.motion_cue:
         fallback_prompt = (
-            f"Slow smooth cinematic camera push-in around {brief.product_form or ctx.raw_title} "
-            f"({brief.materials or 'refined craft finish'}) matching the first frame, {brief.motion_cue or 'gentle ambient lighting sweep'}, "
-            "ultra-clean 5s commercial showcase, no text, no watermark"
+            f"围绕{brief.product_form or ctx.raw_title}（{brief.materials or '精致材质工艺'}）的5秒电影感慢速推进运镜，"
+            f"严格贴合首帧造型，呈现{brief.motion_cue or '柔和自然光影缓缓掠过'}的微动态细节，干净商业广告质感，无文字无水印无畸变"
         )
     else:
         fallback_prompt = base_vp
 
     sys_p = (
-        "你是跨境电商 AI 商业视频导演（图生视频 I2V）。工作流已把上一步生成的商品主图锁为视频首帧，"
+        "你是跨境电商 AI 商业视频导演（图生视频 I2V 专家）。工作流已把上一步生成的商品主图锁为视频首帧，"
         "商品造型完全由首帧决定。请结合产品视觉身份证、核心卖点、历史审稿要求与店群视频偏好，"
-        "精修出一条纯净的英文 5 秒首帧运镜提示词（严禁含中文与文字水印），返回严格 JSON："
-        '{"video_prompt": "英文5秒I2V运镜提示词"}'
+        "精修出一条纯净的简体中文 5 秒首帧运镜提示词（严禁输出 Reviewer refinement 等元说明，严禁夹杂英文整句，严禁文字水印），"
+        '返回严格 JSON：{"video_prompt": "纯净中文5秒I2V运镜提示词"}'
     )
     usr_p = (
         f"商品标题：{ctx.raw_title}\n"
@@ -636,10 +647,8 @@ def refine_video_prompt_from_context(
         + (f"\n{vid_mem_ctx}" if vid_mem_ctx else "")
     )
     data, _ = call_llm_json("video_director", sys_p, usr_p, {"video_prompt": fallback_prompt})
-    refined = str((data or {}).get("video_prompt") or fallback_prompt).strip()
-    if any("\u4e00" <= ch <= "\u9fff" for ch in refined):
-        return fallback_prompt
-    return refined
+    refined = _clean_prompt_noise(str((data or {}).get("video_prompt") or ""))
+    return refined or fallback_prompt
 
 
 def _upsert_pending_video_task(ctx: ProductContext, task_data: dict[str, Any]) -> PendingVideoTask:
@@ -737,8 +746,8 @@ def run_video_step(
         ctx.sourcing.video_prompt = video_prompt
     else:
         video_prompt = (
-            ctx.sourcing.video_prompt.strip()
-            or f"Smooth cinematic commercial product showcase of {ctx.raw_title}, slow camera orbit, soft studio lighting, no text"
+            _clean_prompt_noise(ctx.sourcing.video_prompt)
+            or _default_video_prompt(ctx.raw_title)
         )
 
     def _on_submitted(meta: dict[str, Any]) -> None:
@@ -951,9 +960,9 @@ def sync_pending_video_tasks(
             )
             eff_mode = t.generation_mode or ("i2v_first_frame" if t.source_asset_id else "t2v")
             eff_prompt = (
-                t.prompt_used
-                or ctx.sourcing.video_prompt
-                or f"Smooth cinematic commercial product showcase of {ctx.raw_title}, no text"
+                _clean_prompt_noise(t.prompt_used)
+                or _clean_prompt_noise(ctx.sourcing.video_prompt)
+                or _default_video_prompt(ctx.raw_title)
             )
 
             new_asset, cost = download_video_to_asset(
@@ -1221,9 +1230,9 @@ def discover_trending_products(
         '"trend_reason": "一句话中文爆款与高毛利逻辑(28字内)", '
         '"recommended_video_size": "768P或2K", '
         '"video_roi_reason": "一句话说明为何该品选择768P或2K短视频更具ROI", '
-        '"visual_brief": {"product_form": "造型结构", "materials": "核心材质", "color_palette": "配色", "scene_style": "场景光影", "motion_cue": "适合5秒视频动态"}, '
-        '"image_prompt": "英文高定商业摄影级主图提示词(具体材质、灯光、现代欧美场景、构图、无文字水印)", '
-        '"video_prompt": "英文5秒电影级商业短视频运镜提示词(慢推/环绕运镜、光影流动或蒸汽/材质物理动态、无文字无畸变)"}]}。'
+        '"visual_brief": {"product_form": "中文造型结构", "materials": "核心材质", "color_palette": "配色方案", "scene_style": "场景光影", "motion_cue": "适合5秒视频动态"}, '
+        '"image_prompt": "中文高定商业摄影级主图提示词(具体材质、灯光、现代欧美家居或使用场景、构图、无文字水印，严禁夹杂英文句子)", '
+        '"video_prompt": "中文5秒电影级商业短视频运镜提示词(慢推/环绕运镜、光影流动或蒸汽/材质物理动态、无文字无畸变，严禁夹杂英文句子)"}]}。'
         "要求：严禁出现任何大牌商标词（如Nike/Apple/Dyson）或医疗宣称词，严禁推荐已存在商品清单中的同名或同质化商品。"
     )
     user_prompt = (
@@ -1242,20 +1251,19 @@ def discover_trending_products(
             "recommended_video_size": "2K",
             "video_roi_reason": "磁悬浮光影旋转与胡桃木纹属强视觉冲击，2K 超清（¥0.2201）显著提升转化溢价",
             "visual_brief": {
-                "product_form": "floating glowing sphere moon lamp hovering over cylindrical walnut base",
-                "materials": "matte natural American walnut wood and textured frosted PLA moon globe",
-                "color_palette": "warm dark walnut, warm tungsten amber glow, creamy travertine",
-                "scene_style": "Nordic modern bedroom twilight bedside tabletop",
-                "motion_cue": "slow levitating rotation of moon sphere with warm tungsten light halo",
+                "product_form": "圆柱形胡桃木底座上方悬空发光的磨砂球形月球灯",
+                "materials": "哑光北美黑胡桃实木底座与细腻立体纹理磨砂发光灯球",
+                "color_palette": "深邃胡桃木、温暖钨丝琥珀光、浅米洞石色",
+                "scene_style": "暮色下的北欧现代卧室洞石床头柜氛围场景",
+                "motion_cue": "发光球体在半空缓缓匀速自转，暖色光晕在木纹桌面轻柔晕染",
             },
             "image_prompt": (
-                "Editorial luxury product photography of a minimalist walnut wood base magnetic levitating glowing moon lamp "
-                "floating gently above a matte travertine bedside table in a warm Nordic modern bedroom at twilight, "
-                "soft warm tungsten halo, natural wood grain texture, shallow depth of field, 8k, no text, no watermark"
+                "高定商业产品摄影，一款极简北美胡桃木底座磁吸悬浮发光月球台灯稳稳悬停于哑光米白洞石床头柜上方，"
+                "背景为暮色中温馨通透的北欧现代卧室，柔和暖色氛围光晕勾勒实木自然纹理，浅景深构图，细节锐利高清，无文字无水印"
             ),
             "video_prompt": (
-                "Slow cinematic macro camera push-in toward a minimalist walnut levitating moon lamp gently spinning in mid-air "
-                "above a stone side table, warm ambient glow reflecting on matte wood grain, smooth 5-second luxury product commercial, no text"
+                "5秒电影感微距慢速推进镜头，聚焦洞石边几上方半空中缓缓自转的胡桃木磁吸悬浮月球台灯，"
+                "柔和暖光在哑光木纹表面晕开细腻光晕，画面平稳高级，无文字无水印无畸变"
             ),
         },
         {
@@ -1267,20 +1275,19 @@ def discover_trending_products(
             "recommended_video_size": "2K",
             "video_roi_reason": "油脂萃取液面反光细节丰富，建议采用 2K 超清呈现高定金属机械质感",
             "visual_brief": {
-                "product_form": "compact manual lever portable espresso press with twin-spout portafilter",
-                "materials": "anodized matte black aluminum frame with brushed solid brass accents",
-                "color_palette": "matte obsidian black, warm brushed brass, golden coffee crema",
-                "scene_style": "sunlit rustic oak outdoor camping counter with double-wall glass",
-                "motion_cue": "steady golden espresso crema pouring into clear glass with rising steam",
+                "product_form": "带双流嘴手柄的紧凑型手动杠杆便携意式浓缩咖啡机",
+                "materials": "哑光曜石黑阳极氧化机身拼接精细拉丝实心黄铜压杆",
+                "color_palette": "哑光曜石黑、复古拉丝黄铜金、绵密金黄咖啡油脂",
+                "scene_style": "清晨阳光斜照的复古原木户外露营吧台搭配双层玻璃杯",
+                "motion_cue": "金黄浓厚的浓缩咖啡液稳稳注入透明玻璃杯，细密热气缓缓升腾",
             },
             "image_prompt": (
-                "High-end commercial product photography of a compact matte black and brushed brass manual lever espresso maker "
-                "pulling rich golden crema shot into a double-wall glass cup on a sunlit rustic oak counter, warm morning sunbeams, "
-                "rising delicate steam, crisp metallic reflections, 8k, no text"
+                "高端商业静物摄影，一台哑光黑配拉丝黄铜的复古手压意式咖啡机正在萃取浓厚金黄油脂并滴落进双层透明玻璃杯，"
+                "置于沐浴清晨暖阳的复古原木户外操作台，缕缕细腻热气升腾，金属倒影锐利细腻，浅景深构图，无文字无水印"
             ),
             "video_prompt": (
-                "Smooth cinematic close-up orbit around a matte black and brushed brass manual espresso maker as rich golden coffee crema "
-                "pours steadily into a clear glass cup with gentle rising steam in warm morning sunlight, ultra-clean commercial shot, no text"
+                "5秒电影级近景平稳环绕镜头，展现哑光黑与拉丝黄铜手压咖啡机缓缓压出金黄浓密咖啡油脂落入透明玻璃杯，"
+                "柔和晨光穿透细腻上升的白色热气，质感高级干净，无文字无水印无畸变"
             ),
         },
         {
@@ -1292,19 +1299,19 @@ def discover_trending_products(
             "recommended_video_size": "768P",
             "video_roi_reason": "静态桌面结构清晰且聚焦快速测品，768P（¥0.09）即可达成高性价比投放",
             "visual_brief": {
-                "product_form": "sculptural angled 3-in-1 magnetic wireless charging stand on solid wood pedestal",
-                "materials": "oiled dark walnut timber and champagne anodized aluminum arms",
-                "color_palette": "rich dark walnut, satin silver-champagne, warm felt grey",
-                "scene_style": "minimalist Scandinavian workspace desk mat beside matte ceramic mug",
-                "motion_cue": "soft natural window sunbeam gliding over chamfered aluminum edges",
+                "product_form": "实木方正底座搭配雕塑感斜角支撑臂的三合一磁吸无线充电座",
+                "materials": "护木油润饰深色黑胡桃实木底座与香槟金阳极氧化铝合金支架",
+                "color_palette": "深棕黑胡桃木、香槟缎面金属银、暖灰羊毛毡桌垫",
+                "scene_style": "极简北欧居家办公桌面，旁侧点缀哑光陶瓷咖啡杯",
+                "motion_cue": "窗边柔和自然晨光缓缓滑过斜切金属倒角边缘与温润木纹",
             },
             "image_prompt": (
-                "Minimalist Scandinavian desk setup product photography featuring a sculptural dark walnut wood and brushed aluminum "
-                "3-in-1 magnetic wireless charging stand on a clean warm felt desk mat beside ceramic coffee cup, soft window side light, 8k, no text"
+                "极简北欧桌搭商业摄影，雕塑感深色黑胡桃木与香槟色拉丝铝合金三合一磁吸无线充电座放置于暖灰色羊毛毡桌垫上，"
+                "一旁点缀哑光陶瓷咖啡杯，柔和窗边侧逆光勾勒木质纹理与金属切面，画面干净通透，高清无文字无水印"
             ),
             "video_prompt": (
-                "Slow gliding cinematic tracking shot across a minimalist dark walnut and anodized aluminum magnetic desk stand "
-                "with soft warm window sunlight sweeping over the chamfered metal edges and natural wood grain, calm modern workspace, no text"
+                "5秒平稳电影感横移滑轨镜头，扫过极简黑胡桃木与阳极氧化铝合金三合一磁吸桌面充电座，"
+                "温暖窗边光线缓缓流动过金属斜切倒角与实木肌理，宁静现代桌面氛围，无文字无水印无畸变"
             ),
         },
         {
@@ -1316,18 +1323,19 @@ def discover_trending_products(
             "recommended_video_size": "768P",
             "video_roi_reason": "桌面静物+轻缕热气展示简洁明了，768P 即可达成低成本高转化",
             "visual_brief": {
-                "product_form": "slim round smart cup warmer pad paired with fluted matte ceramic mug",
-                "materials": "frosted stoneware ceramic and anodized satin champagne bezel",
-                "color_palette": "warm oatmeal sage, soft cream stone, brushed champagne",
-                "scene_style": "bright modern home office oak desk by morning window",
-                "motion_cue": "delicate wisps of warm steam curling gently above the ceramic rim",
+                "product_form": "超薄圆形智能恒温杯垫搭配竖纹肌理哑光陶瓷马克杯",
+                "materials": "细腻磨砂粗陶杯身与缎面香槟金超薄金属包边发热底座",
+                "color_palette": "燕麦浅灰绿、温润奶油白石材、淡雅香槟金属",
+                "scene_style": "晨光微亮的现代居家书房橡木桌面",
+                "motion_cue": "杯口一缕细腻温柔的白色热气袅袅升腾，晨光轻拂磨砂釉面",
             },
             "image_prompt": (
-                "Minimalist editorial photography of an oatmeal matte ceramic mug resting on an ultra-slim smart warming coaster "
-                "on an oak study desk with gentle morning steam rising, soft window shadows, 8k, no text"
+                "极简杂志感桌面静物摄影，一只莫兰迪燕麦白磨砂竖纹陶瓷杯静置在超薄香槟金包边智能恒温杯垫上，"
+                "位于晨光通透的现代居家书房橡木桌面，杯口升起细腻温和热气，柔和窗影，细节精致高清，无文字无水印"
             ),
             "video_prompt": (
-                "Gentle slow push-in toward a frosted ceramic mug on a slim desk warmer pad as soft steam rises through warm morning sunlight, no text"
+                "5秒柔和慢速推近镜头，聚焦超薄桌面恒温杯垫上的磨砂陶瓷杯，细腻轻柔的热气在温暖晨光中缓缓升腾，"
+                "背景虚化干净，商业静物广告质感，无文字无水印无畸变"
             ),
         },
         {
@@ -1339,18 +1347,19 @@ def discover_trending_products(
             "recommended_video_size": "2K",
             "video_roi_reason": "透明灯罩暖光折射层次细腻，2K 超清显著突出高客单工艺溢价",
             "visual_brief": {
-                "product_form": "cylindrical camping lantern with brass top handle and ribbed glass shade",
-                "materials": "aged solid brass hardware, matte olive aluminum base, fluted borosilicate glass",
-                "color_palette": "vintage brass, deep olive moss, warm Edison amber glow",
-                "scene_style": "dusk wooden camp table surrounded by soft blurred pine foliage",
-                "motion_cue": "warm Edison filament softly pulsing inside fluted glass as twilight deepens",
+                "product_form": "搭配黄铜顶部提手与竖条纹高硼硅玻璃灯罩的圆柱形复古露营灯",
+                "materials": "做旧实心黄铜五金提手、哑光橄榄绿铝合金底座、竖棱纹高透玻璃灯罩",
+                "color_palette": "复古黄铜金、深邃橄榄绿、温暖爱迪生琥珀灯丝光",
+                "scene_style": "傍晚微暗的户外原木露营桌面，背景为柔焦松林轮廓",
+                "motion_cue": "随着暮色渐浓，竖纹玻璃罩内的暖色爱迪生灯丝柔和呼吸明灭",
             },
             "image_prompt": (
-                "Commercial product photography of a vintage brushed brass and olive matte portable camping lantern with glowing ribbed glass "
-                "sitting on a weathered cedar camp table at dusk, soft pine bokeh background, 8k, no text"
+                "商业户外美学产品摄影，一盏复古拉丝黄铜配橄榄绿哑光底座的便携玻璃露营灯置于暮色中的旧雪松木露营桌面，"
+                "竖棱纹玻璃灯罩透出温润琥珀暖光，背景是柔焦森林松影，材质质感细腻高清，无文字无水印"
             ),
             "video_prompt": (
-                "Smooth cinematic orbit around a brushed brass outdoor camping lantern glowing warmly at twilight on a timber table, natural depth, no text"
+                "5秒平滑电影感环绕运镜，围绕傍晚木质露营桌面上散发暖光的复古黄铜玻璃露营灯缓缓移动，"
+                "玻璃灯罩内暖色光影自然折射流动，背景浅景深松林氛围浓郁，无文字无水印无畸变"
             ),
         },
     ]
@@ -1481,11 +1490,8 @@ def route_rework_intent(
 
 
 def _rewrite_video_prompt_for_rework(ctx: ProductContext, cleaned_feedback: str) -> str:
-    """根据打回意见生成纯净英文首帧图生视频运镜提示词（严禁拼接原始中文投诉）。"""
-    base_vp = (
-        (ctx.sourcing.video_prompt or "").strip()
-        or f"Smooth cinematic commercial product showcase of {ctx.raw_title}, slow camera push-in, soft natural studio light, no text, no distortion"
-    )
+    """根据打回意见生成纯净简体中文首帧图生视频运镜提示词（严禁拼接审稿元说明与英文混杂）。"""
+    base_vp = _clean_prompt_noise(ctx.sourcing.video_prompt or "") or _default_video_prompt(ctx.raw_title)
     if not cleaned_feedback:
         return base_vp
 
@@ -1498,26 +1504,24 @@ def _rewrite_video_prompt_for_rework(ctx: ProductContext, cleaned_feedback: str)
     if is_pure_consistency_note:
         return base_vp
 
-    all_constraints = " ; ".join(ctx.workflow_memory.review_constraints)
+    all_constraints = "；".join(ctx.workflow_memory.review_constraints)
     vis_txt = format_visual_brief_text(ctx.workflow_memory.visual_brief)
     sys_p = (
         "你是跨境电商商业短视频导演（图生视频 I2V 专家）。原视频已绑定商品首帧主图，主体外观严格由首帧控制。"
-        "请把审稿人的累计修改要求融合成一条纯净的英文 5 秒运镜提示词，仅描述镜头运动、光线呼吸感与主体自然物理动态，"
-        "严禁输出中文、严禁出现 'Reviewer refinement' 等元说明、严禁引入文字水印，返回严格 JSON："
-        '{"video_prompt": "英文纯运镜与物理动态提示词"}'
+        "请把审稿人的累计修改要求融合成一条纯净的简体中文 5 秒运镜提示词，仅描述镜头运动、光线呼吸感与主体自然物理动态，"
+        "严禁输出英文整句、严禁出现 Reviewer refinement 或 审稿意见 等元说明、严禁引入文字水印，"
+        '返回严格 JSON：{"video_prompt": "纯净中文运镜与物理动态提示词"}'
     )
     usr_p = (
         f"商品名称：{ctx.raw_title}\n"
         f"视觉身份证：{vis_txt or '沿用首帧'}\n"
-        f"原英文视频提示词：{base_vp}\n"
+        f"原视频提示词：{base_vp}\n"
         f"本轮审稿意见：{cleaned_feedback}"
         + (f"\n累计多轮审稿红线（须全部保留）：{all_constraints}" if all_constraints else "")
     )
     data, _ = call_llm_json("rework_video_prompt", sys_p, usr_p, {"video_prompt": base_vp})
-    rewritten = str((data or {}).get("video_prompt") or base_vp).strip()
-    if any("\u4e00" <= ch <= "\u9fff" for ch in rewritten) or "reviewer refinement" in rewritten.lower():
-        return base_vp
-    return rewritten
+    rewritten = _clean_prompt_noise(str((data or {}).get("video_prompt") or ""))
+    return rewritten or base_vp
 
 
 def run_rework_step(
@@ -1601,10 +1605,10 @@ def run_rework_step(
             old_img_ids = {a.asset_id for a in ctx.generated_assets if a.asset_type == "image"}
             ref_local = resolve_ref_local_path(cleaned_ref)
             prior_constraints = [c for c in ctx.workflow_memory.review_constraints if c != cleaned_feedback]
-            extra_history = f" Keep earlier constraints: {'; '.join(prior_constraints[-2:])}." if prior_constraints else ""
+            extra_history = f"；同时保留此前约束：{'；'.join(prior_constraints[-2:])}" if prior_constraints else ""
             if ref_local:
                 img_prompt = (
-                    f"{cleaned_feedback}.{extra_history} Follow the subject shape, camera composition and ambient lighting from the reference image, 8k, no text"
+                    f"{cleaned_feedback}{extra_history}；保持参考图中的商品主体造型、构图与自然光影氛围，高清无文字无水印"
                     if cleaned_feedback
                     else ""
                 )
@@ -1695,26 +1699,23 @@ def run_rework_step(
 
 
 def suggest_media_prompts(source_input: str) -> dict[str, str]:
-    """根据用户输入商品名称，由大模型大脑一键生成英文生图与短视频导演词。"""
+    """根据用户输入商品名称，由大模型大脑一键生成纯净简体中文生图与短视频导演词。"""
     cleaned = source_input.strip()
     if not cleaned:
         raise ValueError("请先输入商品名称")
 
     system_prompt = (
-        "你是跨境电商商业摄影与TVC短视频导演。请为指定商品生成可直接用于AI模型的英文生图词与5秒视频运镜词，返回严格 JSON："
-        '{"image_prompt": "英文商业主图摄影级提示词，含主体质感、欧美场景、自然布光、景深、8k，严禁文字logo", '
-        '"video_prompt": "英文5秒电影感短视频提示词，含镜头缓慢推进或环绕、光线变化或主体细微物理动态，无文字无畸变"}'
+        "你是跨境电商商业摄影与TVC短视频导演。请为指定商品生成可直接用于AI模型的简体中文生图词与5秒视频运镜词，返回严格 JSON："
+        '{"image_prompt": "纯净中文商业主图摄影级提示词，含主体造型材质质感、欧美家居使用场景、自然布光与浅景深，严禁文字logo水印，严禁夹杂英文句子", '
+        '"video_prompt": "纯净中文5秒电影感短视频提示词，含镜头缓慢推进或环绕、光线变化或主体细微物理动态，画面干净无文字无畸变，严禁夹杂英文句子"}'
     )
     user_prompt = f"目标商品：{cleaned}"
     mock_fallback = {
         "image_prompt": (
-            f"Editorial commercial studio photography of {cleaned}, crafted with refined tactile materials "
-            "on a warm minimalist travertine surface in sunlit European interior, soft directional lighting, crisp focus, 8k, no text"
+            f"{cleaned}高定商业产品静物摄影，精致温润材质工艺细节，置于自然采光的现代简约欧美客厅米白洞石桌面，"
+            "柔和侧逆光勾勒轮廓，浅景深清晰对焦，无文字无水印"
         ),
-        "video_prompt": (
-            f"Slow cinematic camera push-in and smooth 25-degree orbit around {cleaned}, soft natural morning light gliding "
-            "across finely crafted surface details, gentle atmospheric depth, commercial showcase, no text, no watermark"
-        ),
+        "video_prompt": _default_video_prompt(cleaned),
     }
     data, _ = call_llm_json("suggest_prompts", system_prompt, user_prompt, mock_fallback)
     return {
