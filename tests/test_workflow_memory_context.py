@@ -328,7 +328,10 @@ def test_autopilot_rework_memory_accumulation_and_api_ui_contracts() -> None:
             # 前端静态契约与单一入口防回潮校验
             html = client.get("/").text
             css = client.get("/static/style.css").text
-            js = client.get("/static/app.js").text
+            js = "\n".join(
+                client.get(f"/static/js/{m}.js").text
+                for m in ("core", "overview", "sourcing", "growth", "fulfillment", "erp", "system")
+            )
             combined = f"{html}\n{css}\n{js}"
             for marker in [
                 "sysMemoryWrap",

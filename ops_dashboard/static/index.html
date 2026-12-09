@@ -91,6 +91,12 @@
     </div>
 
     <div class="topbar-right">
+      <div class="sim-clock-pill" id="simClockCapsule" title="经营沙盘时间控制">
+        <span id="simClockDot" class="dot dot-muted"></span>
+        <span id="simClockLabel" class="tabular">第 0 天 00:00</span>
+        <button type="button" class="clock-btn" onclick="stepSimTick()" title="推进 1 小时">+1h</button>
+        <button type="button" class="clock-btn" id="simClockToggleBtn" onclick="toggleSimClockMode()">加速</button>
+      </div>
       <div class="job-dock-wrap" id="jobDockWrap">
         <button class="job-dock" id="jobDock" onclick="toggleJobPopover(event)">
           <span class="pulse-dot" id="jobDockDot"></span>
@@ -151,12 +157,21 @@
           <span id="pendingBadge" class="nav-badge tabular">0</span>
         </button>
 
-        <button class="nav-item" data-page="orders" onclick="goPage('orders')">
+        <button class="nav-item" data-page="growth" onclick="goPage('growth')">
+          <span class="nav-left">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>
+            </svg>
+            <span>增长</span>
+          </span>
+        </button>
+
+        <button class="nav-item" data-page="fulfillment" onclick="goPage('fulfillment')">
           <span class="nav-left">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/>
             </svg>
-            <span>订单</span>
+            <span>履约</span>
           </span>
           <span id="ordersBadge" class="nav-badge tabular">0</span>
         </button>
@@ -194,15 +209,15 @@
           </span>
           <span style="font-size:11px;color:var(--text-muted);">↗</span>
         </a>
-        <a id="langflowLink" class="nav-item" href="http://127.0.0.1:7860/flow/e0a1f001-0000-4000-8000-000000000001" target="_blank">
+        <a id="langflowLink" class="nav-item" href="/api/workflow/export" download="ecom_workflow_v2.json">
           <span class="nav-left">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/>
               <rect x="9" y="15" width="6" height="6" rx="1"/><path d="M6 9v3a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9"/><path d="M12 14v1"/>
             </svg>
-            <span>工作流画布</span>
+            <span>编排导出</span>
           </span>
-          <span style="font-size:11px;color:var(--text-muted);">↗</span>
+          <span style="font-size:11px;color:var(--text-muted);">↓</span>
         </a>
       </div>
     </aside>
@@ -214,12 +229,15 @@
       <section id="page-overview" class="page-view">
         <header class="page-header">
           <h1>概览</h1>
+          <div id="overviewHeaderControls" class="page-header-controls"></div>
         </header>
         <div class="page-scroll">
           <div id="kpiStrip" class="kpi-strip"></div>
+          <div id="overviewChartsRow" class="dashboard-charts-row"></div>
+          <div id="overviewChainStrip" class="card"></div>
           <div class="card">
             <div class="card-head">
-              <h2>最近商品</h2>
+              <h2>商品全链路列表</h2>
               <span id="recentCount" class="tabular" style="font-size:12px;color:var(--text-secondary);"></span>
             </div>
             <div id="recentWrap"></div>
@@ -273,6 +291,17 @@
                 <button type="button" class="niche-pill" onclick="pickQuickNiche('宠物好物')">宠物好物</button>
                 <button type="button" class="niche-pill" onclick="pickQuickNiche('家居香薰')">家居香薰</button>
                 <button type="button" class="niche-pill" onclick="pickQuickNiche('咖啡器具')">咖啡器具</button>
+              </div>
+              <div class="batch-import-bar">
+                <span style="font-size:12px;color:var(--text-secondary);font-weight:600;">混合批量入库</span>
+                <select id="batchGenCount" class="mini-select">
+                  <option value="6">6 款</option>
+                  <option value="12" selected>12 款</option>
+                  <option value="30">30 款</option>
+                  <option value="50">50 款</option>
+                </select>
+                <button type="button" id="fetchPublicBtn" class="btn btn-secondary btn-sm" onclick="fetchPublicSourcingPreview()">混合选品预览</button>
+                <button type="button" id="batchGenBtn" class="btn btn-shopify btn-sm" onclick="runBatchSourcingImport()">一键批量入库上架</button>
               </div>
             </div>
             <div id="autopilotStage" class="autopilot-stage"></div>
@@ -396,16 +425,28 @@
         </div>
       </section>
 
-      <!-- 页面 4：订单与 ROI -->
-      <section id="page-orders" class="page-view">
-        <header class="page-header">
-          <h1>订单与 ROI</h1>
+      <!-- 页面 4：增长与推流 -->
+      <section id="page-growth" class="page-view">
+        <header class="page-header erp-header">
+          <h1>增长与推流</h1>
+          <div id="growthHeaderControls" class="erp-header-controls"></div>
+        </header>
+        <div class="page-scroll">
+          <div id="growthStage" class="erp-stack"></div>
+        </div>
+      </section>
+
+      <!-- 页面 5：跨境履约与订单 -->
+      <section id="page-fulfillment" class="page-view">
+        <header class="page-header erp-header">
+          <h1>跨境履约与订单</h1>
+          <div id="fulfillmentHeaderControls" class="erp-header-controls"></div>
         </header>
         <div class="page-scroll">
           <div id="ordersKpiStrip" class="kpi-strip kpi-strip-4"></div>
           <div class="card">
             <div class="card-head">
-              <h2>订单明细</h2>
+              <h2>物流轨迹与订单台账</h2>
               <span id="ordersTableCount" class="tabular" style="font-size:12px;color:var(--text-secondary);"></span>
             </div>
             <div id="ordersTableWrap"></div>
@@ -413,7 +454,7 @@
         </div>
       </section>
 
-      <!-- 页面 5：ERP 管理 -->
+      <!-- 页面 6：ERP 管理 -->
       <section id="page-erp" class="page-view">
         <header class="page-header erp-header">
           <h1>ERP 管理</h1>
@@ -424,21 +465,28 @@
         </div>
       </section>
 
-      <!-- 页面 6：系统 -->
+      <!-- 页面 7：系统与压测 -->
       <section id="page-system" class="page-view">
         <header class="page-header">
-          <h1>系统状态</h1>
+          <h1>系统状态与原生工作流</h1>
         </header>
-        <div class="page-scroll">
+        <div class="page-scroll system-scroll">
           <div id="sysHero"></div>
           <div id="sysGrid" class="sys-grid"></div>
           <div id="sysMemoryWrap"></div>
+          <div id="sysStressWrap"></div>
         </div>
       </section>
 
     </main>
   </div>
 
-<script src="/static/app.js"></script>
+<script src="/static/js/core.js"></script>
+<script src="/static/js/overview.js"></script>
+<script src="/static/js/sourcing.js"></script>
+<script src="/static/js/growth.js"></script>
+<script src="/static/js/fulfillment.js"></script>
+<script src="/static/js/erp.js"></script>
+<script src="/static/js/system.js"></script>
 </body>
 </html>

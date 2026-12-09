@@ -34,6 +34,7 @@ html, body {
   z-index: 40;
   height: 62px;
   background: rgba(248, 247, 244, 0.90);
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--s-border);
 }
@@ -284,6 +285,7 @@ html, body {
   color: #FFFFFF;
   font-size: 11px;
   font-weight: 600;
+  -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
 }
 .prod-info {
@@ -641,6 +643,7 @@ html, body {
   position: fixed;
   inset: 0;
   background: rgba(17, 18, 20, 0.42);
+  -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
   z-index: 90;
   display: none;
@@ -852,4 +855,73 @@ html, body {
   .store-search-wrap, .ops-back-link { display: none; }
   .store-nav-inner { padding: 0 14px; }
   .store-main { padding: 18px 14px 48px; }
+}
+
+
+/* 独立站 2.0：优惠券核销与自助查件样式 */
+.coupon-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.track-search-bar {
+  display: flex;
+  gap: 10px;
+  max-width: 620px;
+  margin-bottom: 20px;
+}
+.track-card {
+  background: var(--s-surface);
+  border: 1px solid var(--s-border);
+  border-radius: 16px;
+  padding: 22px;
+  box-shadow: var(--s-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.track-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.track-bar {
+  height: 8px;
+  border-radius: 99px;
+  background: var(--s-surface-alt);
+  overflow: hidden;
+}
+.track-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--s-accent);
+  transition: width .3s ease;
+}
+.track-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-left: 2px solid var(--s-border);
+  padding-left: 16px;
+  margin-left: 6px;
+}
+.track-step {
+  position: relative;
+}
+.track-step-dot {
+  position: absolute;
+  left: -22px;
+  top: 5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--s-accent);
+  border: 2px solid var(--s-surface);
+}
+.track-step-body {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--s-surface-alt);
 }

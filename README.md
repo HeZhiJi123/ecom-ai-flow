@@ -1,26 +1,28 @@
-# Ecom-AI-Flow
+# Ecom-AI-Flow 2.0
 
-基于 **Langflow** 与 **FastAPI** 构建的跨境电商 AI 全链路工作台与自研独立站系统，打通「**全网选品 → 多语 Listing 与母版套图 → 首帧锚定商品视频 → 人工审核与打回返工 → 自研独立站 / Shopify 上架 → 轻 ERP 业财闭环**」。
+基于 **FastAPI**、**原生异步 DAG 引擎** 与 **SQLite 冷热分离持久化架构** 构建的跨境电商 AI 全链路工作台与自研独立站系统，打通「**① 全网选品与公开数据集接入 → ② 供应链找厂比价与样品门禁 → ③ 纯净中文提示词生图与首帧一致短视频 → ④ 双栏审核、打回返工与合规上架 → ⑤ 5 渠道引流与创意赛马 → ⑥ 获客漏斗、优惠券与 CRM 召回 → ⑦ 6 段跨境物流与 RMA 冲账 → ⑧ 轻 ERP 业财一体与 AI 店群记忆反哺**」全闭环。
 
 ## 核心能力
 
-- **5 节点工作流画布驱动（Langflow DAG）**：`custom_components/ecommerce/` 提供选品、图文创意、短视频、审核返工、上架与 ERP 同步 5 个可视化节点，后台队列通过 `lfx.graph.Graph` 动态加载画布拓扑（[flows/ecom_full_pipeline.json](flows/ecom_full_pipeline.json)）执行。
-- **国内商家视角双栏工作台**：采用固定视口极简布局与明暗双主题，涵盖「概览、新建商品、审核、订单、ERP、系统」6 大独立模块与全局搜索、多币种切换（人民币 ¥ / 美元 $）、非阻塞任务进度浮窗。
-- **自研多语多币独立站（`/store`）**：开箱即用的 C 端独立站前台，支持英语 / 德语 / 日语自动切换、美元 / 欧元 / 日元实时折算与下单闭环，并兼容 Shopify Admin REST 幂等存草稿 / 正式上架。
-- **轻 ERP 业财一体**：自动生成 SKU 库存台账，下单自动扣减库存、跌破安全库存自动触发采购补货单、订单自动拆账核算净利与团队绩效提成，支持导出对账单 CSV。
-- **一致性视觉生成与异步容错**：
-  - 图 #1 定母版造型，图 #2~#N 自动参考图 #1 执行以图生图换视角（`img2img_series`）；
-  - 默认锁定已采纳主图作为 `MiniMax-H3` 首帧生成商品一致视频（I2V），并由大模型结合上下文精修运镜词；
-  - 视频网关支持提交即落盘任务凭证、云端 `transferring` 转存自适应宽限（`VIDEO_POLL_TIMEOUT_SEC` + `VIDEO_TRANSFER_GRACE_SEC`），超时未回传可通过前端「同步云端视频」按钮零费用取回成品；
-  - 支持审核打回后上传/粘贴参考图定向重跑对应环节，保留旧版已采纳资产直至新版本生成完毕。
-- **双层轻量记忆**：单品内通过 `WorkflowMemory` 在节点间传递视觉身份证、审稿约束与交接轨迹；跨商品通过 SQLite `store_memories` 实现零费用选品去重防撞款与置顶规则约束。
-- **按模块热感知配置（`MOCK_MODE=auto`）**：`.env` 实时热加载，已填密钥的模块自动启用真实接口，未配置模块自动降级本地模拟，测试环境通过 `ECOM_FORCE_MOCK=true` 与独立临时路径完全隔离。
+- **8 段全链路实时经营沙盘与百倍引擎**：
+  - 采用进程内原生异步 DAG 引擎（`ecom_core/dag_engine.py`，零 `lfx` 运行时反射开销），保留标准 `flows/ecom_full_pipeline.json` 工作流拓扑兼容；
+  - 结合 SQLite WAL 持久连接池、20+ 复合索引、`product_blobs` 冷热分离与列表分页稀疏投影（500 / 2000 SKU 全页刷新 `< 30 KB`、`<= 50 ms`）；
+  - 配备事件驱动经营时钟（小时/天/30 天一键推演）、L2 盈利/退货反哺选品记忆飞轮与 SSE 实时增量推送。
+- **供应链选厂闭环与上架硬门禁**：
+  - 新品自动匹配国内产业带认证工厂，提供阶梯价、MOQ、交期与 `1688 比价 ↗` 直达检索，支持寄样/质检状态流转、人工录入新工厂与主/备供应商锁定；
+  - 正式上架强制执行「合规通过 + 已确认主供应商」双门禁（支持存草稿）；锁厂后原子反写商品采购成本与 ERP 库存单价，并联动手动及低库存自动采购单。
+- **商业级灰阶工作台（7 模块原生前端）**：
+  - 严格遵循 `4/8/12/16/24/32px` 间距、光学同心圆角、等宽数字 `tabular-nums`、纯灰阶 + 单强调蓝（涨幅专属绿）与原生 SVG 图表（零外链 CDN、明暗双主题）；
+  - **严格语种双轨隔离**：国内运营工作台全面纯中文展示，海外 C 端独立站（`/store`）全英文及多语种（英语 / 德语 / 日语）零中文泄漏，支持真实公开跨境商品数据导入（UCI / Kaggle、DummyJSON 等实拍图库）。
+- **本机双浏览器自动化验收与防强缓存**：
+  - 服务端下发 `no-store` 策略与静态资源指纹 `?v=<hash>`；
+  - 提供 [verify_live_browsers.py](scripts/verify_live_browsers.py)，直接驱动本机桌面版 Google Chrome 与 Microsoft Edge 在 `1440×900` 与 `1280×720` 双视口执行真实点击交互、零溢卡布局审计、暗夜主题与 `/store` 纯英文验收（支持 `--show` 弹出桌面窗口观摩）。
 
 ## 默认模型与网关配置
 
 - **大模型大脑**：`deepseek-chat`（兼容 OpenAI 接口）
 - **生图模型**：`gpt-image-2.6-sunburst`（兼容 `/images/generations` 与 `/responses` 及图生图参考图传入）
-- **视频模型**：`MiniMax-H3`（默认支持 `768P` 标清 / `2K` 超清及首帧图生视频）
+- **视频模型**：`MiniMax-H3`（默认支持 `768P` 标清 / `2K` 超清及首帧图生视频 I2V）
 
 ## 快速开始
 
@@ -37,7 +39,7 @@ cp .env.example .env
 copy .env.example .env
 ```
 
-按需在 `.env` 中填入对应模块的 API Key；未配置的模块保持 `MOCK_MODE=auto` 即可使用内置模拟数据完整体验全链路。
+按需在 `.env` 中填入对应模块的 API Key；未配置的模块保持 `MOCK_MODE=auto` 即可使用内置本地模拟与公开数据集完整体验全链路。
 
 ### 2. 启动服务
 
@@ -58,42 +60,38 @@ copy .env.example .env
 **macOS / Linux（或手动启动）：**
 
 ```bash
-# 终端 1：运营工作台与自研独立站（默认 http://127.0.0.1:8501）
+# 运营工作台与自研独立站（默认 http://127.0.0.1:8501）
 uvicorn ops_dashboard.app:app --host 127.0.0.1 --port 8501
-
-# 终端 2（可选）：Langflow 工作流画布（默认 http://127.0.0.1:7860）
-LANGFLOW_COMPONENTS_PATH=./custom_components LANGFLOW_LOAD_FLOWS_PATH=./flows python scripts/run_langflow.py run --host 127.0.0.1 --port 7860
 ```
 
-## 自动化测试
+## 自动化测试与百倍压测
 
 全仓测试均采用模拟隔离机制（`ECOM_FORCE_MOCK=true` + 临时目录），不触发外部付费 API、不污染本地运行库，请在项目根目录运行：
 
 ```bash
-python -W error::SyntaxWarning -m tests.test_e2e_mock
-python -W error::SyntaxWarning -m tests.test_async_jobs_and_video
-python -W error::SyntaxWarning -m tests.test_langflow_sync
-python -W error::SyntaxWarning -m tests.test_self_hosted_commerce
-python -W error::SyntaxWarning -m tests.test_erp_closed_loop
-python -W error::SyntaxWarning -m tests.test_autopilot_and_rework
-python -W error::SyntaxWarning -m tests.test_workflow_driven_engine
-python -W error::SyntaxWarning -m tests.test_video_i2v_consistency
-python -W error::SyntaxWarning -m tests.test_workflow_memory_context
-python -W error::SyntaxWarning -m tests.test_video_async_resilience
+# 全量运行 16 套自动化回归与 Chrome/Edge 双浏览器 TDD（45 项用例）
+ECOM_FORCE_MOCK=true python -W error::SyntaxWarning -m pytest tests -v
+
+# 运行百倍性能与 30 KB 载荷硬门禁基准
+ECOM_FORCE_MOCK=true python -W error::SyntaxWarning scripts/bench_100x.py
+
+# 启动真实端口（如 8501）后，运行本机 Chrome + Edge 独立桌面窗口验收（可加 --show 弹窗观摩）
+python -W error::SyntaxWarning scripts/verify_live_browsers.py --url http://127.0.0.1:8501 --show
 ```
 
 ## 目录结构
 
 ```text
 ecom-ai-flow/
-├── custom_components/ecommerce/  # Langflow 5 个电商业务自定义组件
-├── ecom_core/                    # 配置热读、数据契约、网关、业务流水线、队列、记忆与轻 ERP
-├── flows/                        # 预置 5 节点全链路工作流 JSON
-├── ops_dashboard/                # FastAPI 后端与原生静态工作台及独立站前台（static/*）
-├── scripts/                      # 工作流构建、Windows 启停与跨平台启动脚本
-├── tests/                        # 10 套全链路与契约回归测试
+├── custom_components/ecommerce/  # 5 个可视化编排节点组件（兼容 Langflow 画布导出）
+├── ecom_core/                    # 原生异步 DAG、SQLite 持久池、供应链选厂、引流/CRM/履约/ERP 与沙盘引擎
+├── flows/                        # 预置 5 节点标准工作流拓扑 JSON
+├── ops_dashboard/                # FastAPI 后端与 7 模块原生前端工作台 + /store 2.0 独立站（static/*）
+├── scripts/                      # Windows 运维脚本、百倍压测与桌面双浏览器实测验收脚本
+├── tests/                        # 16 套全链路、性能门禁、供应链门禁与多浏览器同步 TDD 测试
 ├── .env.example                  # 环境变量配置模板
-├── CHANGELOG.md                  # 版本更新日志
+├── CHANGELOG.md                  # 语义化版本更新日志
+├── requirements.txt              # 核心运行与验收依赖清单
 └── LICENSE                       # MIT 开源许可证
 ```
 

@@ -1,112 +1,34 @@
-"""后台异步任务管理器：统一经由 Langflow 工作流画布 DAG 引擎执行并回传节点级实时可观测进度。"""
+"""后台异步任务管理器：统一接入 SQLite 持久化任务队列与原生毫秒级 DAG 引擎执行。"""
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
-import threading
-import time
-import uuid
+from __future__ import annotations
+
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
-
 from ecom_core.cost_tracker import EcomLedger
+from ecom_core.job_queue import (
+    JobState,
+    append_job_event as _append_job_event,
+    create_job as _create_job,
+    get_job,
+    list_jobs,
+    set_job_step as _set_job_step,
+    submit_worker,
+    update_job as _update_job,
+)
 from ecom_core.model_gateway import VideoTaskPendingError
 import ecom_core.pipeline as pipeline_mod
 import ecom_core.workflow_runner as workflow_runner
 
-
-class JobState(BaseModel):
-    """单个后台生成任务的实时状态快照（含画布来源、拓扑节点步骤与实时事件流）。"""
-
-    job_id: str
-    job_type: Literal["pipeline", "redraw", "video", "autopilot", "rework"]
-    engine: str = "langflow_dag"
-    flow_source: str = ""
-    flow_name: str = ""
-    product_id: str = ""
-    product_ids: list[str] = Field(default_factory=list)
-    title: str = ""
-    status: Literal["queued", "running", "completed", "failed"] = "queued"
-    progress: int = 0
-    stage: str = "排队中"
-    error: str = ""
-    steps: list[dict[str, Any]] = Field(default_factory=list)
-    events: list[dict[str, Any]] = Field(default_factory=list)
-    budget_limit_cny: float = 0.5
-    spent_cny: float = 0.0
-    started_at: float
-    updated_at: float
-    finished_at: float | None = None
-
-    def to_public_dict(self) -> dict[str, Any]:
-        """输出包含动态已耗时的前端展示字典。"""
-        end_ts = self.finished_at if self.finished_at is not None else time.time()
-        return {
-            **self.model_dump(),
-            "elapsed_sec": max(0, int(end_ts - self.started_at)),
-        }
-
-
-_LOCK = threading.Lock()
-_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ecom-job")
-_JOBS: dict[str, JobState] = {}
-
-
-def _prune_old_jobs() -> None:
-    """保留最近 50 条任务记录，防止内存无限增长。"""
-    if len(_JOBS) <= 50:
-        return
-    finished = sorted(
-        (j for j in _JOBS.values() if j.status in {"completed", "failed"}),
-        key=lambda x: x.updated_at,
-    )
-    for item in finished[: max(0, len(_JOBS) - 50)]:
-        _JOBS.pop(item.job_id, None)
-
-
-def _create_job(
-    job_type: Literal["pipeline", "redraw", "video", "autopilot", "rework"],
-    title: str,
-    product_id: str = "",
-    steps: list[dict[str, Any]] | None = None,
-    budget_limit_cny: float = 0.5,
-    product_ids: list[str] | None = None,
-    flow_source: str = "",
-    flow_name: str = "",
-) -> JobState:
-    now = time.time()
-    job = JobState(
-        job_id=f"job_{uuid.uuid4().hex[:8]}",
-        job_type=job_type,
-        flow_source=flow_source,
-        flow_name=flow_name,
-        product_id=product_id,
-        product_ids=list(product_ids or ([product_id] if product_id else [])),
-        title=title,
-        status="queued",
-        progress=3,
-        stage="排队中",
-        steps=list(steps or []),
-        budget_limit_cny=float(budget_limit_cny),
-        started_at=now,
-        updated_at=now,
-    )
-    with _LOCK:
-        _JOBS[job.job_id] = job
-        _prune_old_jobs()
-    return job
-
-
-def _update_job(job_id: str, **fields: Any) -> None:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return
-        for k, v in fields.items():
-            setattr(job, k, v)
-        job.updated_at = time.time()
-        if job.status in {"completed", "failed"} and job.finished_at is None:
-            job.finished_at = job.updated_at
+__all__ = [
+    "JobState",
+    "get_job",
+    "list_jobs",
+    "submit_pipeline_job",
+    "submit_autopilot_job",
+    "submit_rework_job",
+    "submit_redraw_job",
+    "submit_video_job",
+]
 
 
 def _steps_from_flow_meta(flow_meta: dict[str, Any]) -> list[dict[str, Any]]:
@@ -128,83 +50,6 @@ def _steps_from_flow_meta(flow_meta: dict[str, Any]) -> list[dict[str, Any]]:
     return steps
 
 
-def _set_job_step(
-    job_id: str,
-    step_id: str,
-    status: Literal["pending", "running", "done", "skipped", "failed"],
-    summary: str = "",
-    duration_ms: int | None = None,
-    cost_usd: float | None = None,
-    component_type: str = "",
-) -> None:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return
-        new_steps: list[dict[str, Any]] = []
-        matched_done = False
-        for s in job.steps:
-            is_match = (s.get("id") == step_id) or (component_type and s.get("component_type") == component_type)
-            if is_match:
-                matched_done = True
-                updated = dict(s)
-                updated["status"] = status
-                if summary:
-                    updated["summary"] = summary
-                if duration_ms is not None:
-                    updated["duration_ms"] = int(duration_ms)
-                if cost_usd is not None:
-                    updated["cost_usd"] = round(float(cost_usd), 4)
-                new_steps.append(updated)
-            else:
-                new_steps.append(s)
-        if status == "done" and matched_done:
-            for s in new_steps:
-                if s.get("status") == "pending":
-                    s["status"] = "running"
-                    break
-        job.steps = new_steps
-        job.updated_at = time.time()
-
-
-def _append_job_event(
-    job_id: str,
-    step: str,
-    title: str,
-    detail: str = "",
-    links: list[dict[str, str]] | None = None,
-    media_urls: list[str] | None = None,
-) -> None:
-    evt = {
-        "ts": datetime.now().strftime("%H:%M:%S"),
-        "step": step,
-        "title": title,
-        "detail": detail,
-        "links": list(links or []),
-        "media_urls": list(media_urls or []),
-    }
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        if not job:
-            return
-        job.events = [*job.events, evt][-60:]
-        job.updated_at = time.time()
-
-
-def get_job(job_id: str) -> dict[str, Any] | None:
-    """查询单个任务当前进度快照。"""
-    with _LOCK:
-        job = _JOBS.get(job_id)
-        return job.to_public_dict() if job else None
-
-
-def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
-    """按创建时间倒序列出后台任务。"""
-    with _LOCK:
-        items = sorted(_JOBS.values(), key=lambda x: x.started_at, reverse=True)[:limit]
-        return [j.to_public_dict() for j in items]
-
-
 def _make_vertex_progress_handler(
     job_id: str,
     *,
@@ -214,7 +59,7 @@ def _make_vertex_progress_handler(
     accumulated_pids: list[str],
     spent_box: list[float],
 ) -> Any:
-    """将工作流画布每个完成节点回调统一映射为步骤轨道状态与时间线证据流。"""
+    """将工作流每个完成节点回调统一映射为持久化步骤状态与时间线证据流。"""
     done_in_round = [0]
 
     def _on_vertex_done(info: dict[str, Any]) -> None:
@@ -304,7 +149,7 @@ def submit_pipeline_job(
     video_size: str | None = None,
     video_ratio: str | None = None,
 ) -> dict[str, Any]:
-    """异步提交人工建品 / 竞品链接任务（经当前生效 Langflow 画布 DAG 真实拓扑执行）。"""
+    """异步提交人工建品 / 竞品链接任务（由原生 DAG 引擎执行并落盘持久化）。"""
     img_count = max(1, min(int(image_count), 4))
     flow_meta = workflow_runner.inspect_active_flow()
     steps = _steps_from_flow_meta(flow_meta)
@@ -320,9 +165,9 @@ def submit_pipeline_job(
         pids: list[str] = []
         spent_box = [0.0]
         try:
-            _update_job(job.job_id, status="running", progress=10, stage="驱动画布执行")
+            _update_job(job.job_id, status="running", progress=10, stage="驱动工作流执行")
             if steps:
-                _set_job_step(job.job_id, steps[0]["id"], "running", "正在运行画布节点...")
+                _set_job_step(job.job_id, steps[0]["id"], "running", "正在运行工作流节点...")
 
             handler = _make_vertex_progress_handler(
                 job.job_id,
@@ -372,6 +217,7 @@ def submit_pipeline_job(
                     },
                 },
                 on_vertex_done=handler,
+                job_id=job.job_id,
             )
             final_pid = str((result.get("final_context_data") or {}).get("product_id") or (pids[0] if pids else ""))
             _update_job(
@@ -383,10 +229,10 @@ def submit_pipeline_job(
                 product_ids=pids or ([final_pid] if final_pid else []),
             )
         except Exception as exc:
-            _append_job_event(job.job_id, "workflow", "画布执行异常", str(exc))
+            _append_job_event(job.job_id, "workflow", "工作流执行异常", str(exc))
             _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
 
-    _EXECUTOR.submit(_worker)
+    submit_worker(_worker)
     return get_job(job.job_id) or job.to_public_dict()
 
 
@@ -398,7 +244,7 @@ def submit_autopilot_job(
     budget_limit_cny: float = 0.50,
     auto_localize: bool = True,
 ) -> dict[str, Any]:
-    """异步提交 AI 全自动选品开跑任务：直接读取当前生效 Langflow 画布 DAG 拓扑执行并回传实时节点进度。"""
+    """异步提交 AI 全自动选品开跑任务（由原生 DAG 引擎执行并持久化事件流）。"""
     run_cnt = max(1, min(int(count or 1), 3))
     img_cnt = max(1, min(int(image_count or 2), 4))
     limit_cny = max(0.0, float(budget_limit_cny if budget_limit_cny is not None else 0.50))
@@ -419,11 +265,11 @@ def submit_autopilot_job(
         created_pids: list[str] = []
         spent_box = [0.0]
         try:
-            _update_job(job.job_id, status="running", progress=6, stage="加载工作流画布")
+            _update_job(job.job_id, status="running", progress=6, stage="加载工作流拓扑")
             _append_job_event(
                 job.job_id,
                 "workflow",
-                f"启动工作流引擎（{flow_meta.get('source_label')} · {len(steps)} 个画布节点）",
+                f"启动工作流引擎（{flow_meta.get('source_label')} · {len(steps)} 个节点）",
                 f"工作流：{flow_meta.get('flow_name')}，目标赛道：{focus_label}",
             )
 
@@ -480,6 +326,7 @@ def submit_autopilot_job(
                         },
                     },
                     on_vertex_done=handler,
+                    job_id=job.job_id,
                 )
                 final_data = result.get("final_context_data") or {}
                 item_usd = sum(float(c.get("cost_usd") or 0.0) for c in (final_data.get("costs") or []) if isinstance(c, dict))
@@ -489,7 +336,7 @@ def submit_autopilot_job(
             _append_job_event(
                 job.job_id,
                 "review",
-                "画布全链路执行完成，已进入人工审核台",
+                "工作流全链路执行完成，已进入人工审核台",
                 f"共产出 {len(created_pids)} 款商品，等待审核官确认上架或打回返工",
             )
             _update_job(job.job_id, status="completed", progress=100, stage="已完成")
@@ -497,7 +344,7 @@ def submit_autopilot_job(
             _append_job_event(job.job_id, "workflow", "工作流执行异常", str(exc))
             _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
 
-    _EXECUTOR.submit(_worker)
+    submit_worker(_worker)
     return get_job(job.job_id) or job.to_public_dict()
 
 
@@ -507,7 +354,7 @@ def submit_rework_job(
     reference_image_url: str = "",
     targets: list[Literal["copy", "image", "video"]] | None = None,
 ) -> dict[str, Any]:
-    """异步提交审核打回返工任务：经 lfx.graph.Graph 调度画布 EcomReviewRework 节点执行。"""
+    """异步提交审核打回返工任务：经原生 DAG 引擎驱动 EcomReviewRework 节点执行。"""
     ledger = EcomLedger()
     ctx = ledger.get_product(product_id)
     if not ctx:
@@ -553,6 +400,7 @@ def submit_rework_job(
                 feedback_text=feedback_text,
                 reference_image_url=reference_image_url,
                 targets=targets,
+                job_id=job.job_id,
             )
             for t in routed:
                 _set_job_step(job.job_id, t, "done", "返工完成")
@@ -580,7 +428,7 @@ def submit_rework_job(
                 error=str(exc),
             )
 
-    _EXECUTOR.submit(_worker)
+    submit_worker(_worker)
     return get_job(job.job_id) or job.to_public_dict()
 
 
@@ -622,7 +470,7 @@ def submit_redraw_job(
         except Exception as exc:
             _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
 
-    _EXECUTOR.submit(_worker)
+    submit_worker(_worker)
     return get_job(job.job_id) or job.to_public_dict()
 
 
@@ -635,7 +483,7 @@ def submit_video_job(
     reference_image_url: str = "",
     use_first_frame: bool = True,
 ) -> dict[str, Any]:
-    """异步提交短视频生成任务（支持锁定主图首帧图生视频 I2V 与自定义提示词/参数覆盖）。"""
+    """异步提交短视频生成任务（默认锁定主图首帧图生视频 I2V 与参数覆盖）。"""
     ledger = EcomLedger()
     ctx = ledger.get_product(product_id)
     if not ctx:
@@ -671,5 +519,5 @@ def submit_video_job(
                 error=str(exc),
             )
 
-    _EXECUTOR.submit(_worker)
+    submit_worker(_worker)
     return get_job(job.job_id) or job.to_public_dict()

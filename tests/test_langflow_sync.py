@@ -10,6 +10,7 @@ from PIL import Image
 
 from ecom_core.config import set_offline_demo_mode
 from ecom_core.erp_service import ErpService
+from ecom_core.supplier_service import confirm_product_supplier, get_product_supply_chain
 
 
 def _make_png_file(path: Path, color: tuple[int, int, int] = (225, 210, 190)) -> Path:
@@ -152,6 +153,11 @@ def test_five_node_flow_wait_rework_approve_and_erp() -> None:
             )
             d4_ok = n4_approve.run_node()
             assert d4_ok.data["_review_approved"] is True
+
+            # 供应链选厂确认门禁：正式上架前须先锁定主供应商
+            sc_info = get_product_supply_chain(pid)
+            assert len(sc_info["quotes"]) >= 1
+            confirm_product_supplier(pid, sc_info["quotes"][0]["quote_id"], role="primary")
 
             n5_pub = EcomShopifyPublishComponent().set(
                 in_product_ctx=d4_ok,

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
 import io
 import json
+import os
 import re
 import time
 import uuid
@@ -12,7 +13,7 @@ from typing import Any, Callable
 
 import httpx
 from openai import OpenAI
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from ecom_core.config import get_settings
 from ecom_core.models import CostItem, GeneratedAsset, ProductContext
@@ -169,26 +170,23 @@ def call_llm_json(
     return data, cost
 
 
-def _create_mock_product_image(save_path: Path, title: str, variant_idx: int) -> None:
-    """生成本地高颜值 Mock 商品场景样图，便于零成本联调审核台对比功能。"""
-    palettes = [
-        ((245, 240, 232), (45, 55, 72), "Lifestyle Studio Scene"),
-        ((232, 241, 245), (26, 54, 93), "Minimalist Desk Scene"),
-        ((244, 236, 247), (68, 51, 122), "Warm Home Detail Shot"),
-    ]
-    bg, accent, scene_label = palettes[variant_idx % len(palettes)]
-    img = Image.new("RGB", (800, 800), color=bg)
-    draw = ImageDraw.Draw(img)
+def _create_mock_product_image(
+    save_path: Path,
+    title: str,
+    variant_idx: int,
+    price_usd: float = 49.9,
+    category: str = "智能家居",
+) -> None:
+    """生成零费用高保真商拍影棚样图，便于零成本全链路联调与多视角对比。"""
+    from ecom_core.data_sources import render_studio_product_image
 
-    # 绘制卡片边框与中心商品占位块
-    draw.rectangle([40, 40, 760, 760], outline=accent, width=4)
-    draw.rounded_rectangle([180, 160, 620, 560], radius=24, fill=(255, 255, 255), outline=accent, width=3)
-    draw.text((220, 320), f"AI GENERATED #{variant_idx + 1}", fill=accent)
-    draw.text((220, 360), scene_label, fill=(100, 116, 139))
-    short_title = (title[:36] + "...") if len(title) > 36 else title
-    draw.text((100, 630), f"Product: {short_title}", fill=accent)
-    draw.text((100, 670), "Mock preview (Configure IMAGE_API_KEY in .env for real generation)", fill=(120, 120, 120))
-    img.save(save_path, format="PNG")
+    render_studio_product_image(
+        save_path=save_path,
+        title=title,
+        category=category,
+        price_usd=price_usd,
+        variant_idx=variant_idx,
+    )
 
 
 def _build_responses_img2img_payload(
@@ -275,7 +273,12 @@ def generate_product_images(
             item_start = time.perf_counter()
             asset_id = f"img_{uuid.uuid4().hex[:8]}"
             file_path = media_dir / f"{asset_id}.png"
-            _create_mock_product_image(file_path, ctx.raw_title or ctx.product_id, i)
+            _create_mock_product_image(
+                file_path,
+                ctx.raw_title or ctx.product_id,
+                i,
+                price_usd=ctx.effective_selling_price_usd,
+            )
             item_ms = max(1, int((time.perf_counter() - item_start) * 1000))
             assets.append(
                 GeneratedAsset(
@@ -856,24 +859,52 @@ def generate_product_video(
     media_dir = Path(settings.media_storage_dir) / ctx.product_id
     media_dir.mkdir(parents=True, exist_ok=True)
 
-    if not settings.is_video_live:
-        if progress_cb:
-            progress_cb(100, "已完成")
-        cost = CostItem(
-            stage="video",
-            provider="mock-video",
-            model=model_name,
-            cost_usd=0.0,
-            duration_ms=int((time.perf_counter() - start) * 1000) + 180,
-            is_mock=True,
-        )
-        return None, cost
-
     effective_src: Path | None = None
     if use_first_frame and source_image_path:
         cand = Path(source_image_path)
         if cand.is_file():
             effective_src = cand
+
+    if not settings.is_video_live:
+        asset: GeneratedAsset | None = None
+        if os.environ.get("ECOM_SIM_VIDEO_MP4", "1").strip().lower() in {"1", "true", "yes"}:
+            from ecom_core.data_sources import render_kenburns_promo_video
+
+            vid_id = f"vid_{uuid.uuid4().hex[:8]}"
+            vid_path = media_dir / f"{vid_id}.mp4"
+            ok = render_kenburns_promo_video(
+                source_image_path=effective_src,
+                output_mp4_path=vid_path,
+                title=ctx.raw_title or ctx.product_id,
+                ratio=video_ratio or settings.video_ratio or "16:9",
+            )
+            if ok:
+                gen_mode_sim = "i2v_first_frame" if effective_src else "sim_text2video"
+                asset = GeneratedAsset(
+                    asset_id=vid_id,
+                    asset_type="video",
+                    local_path=str(vid_path),
+                    preview_url=f"/media/{ctx.product_id}/{vid_id}.mp4",
+                    prompt_used=prompt,
+                    adopted=True,
+                    model_used="local-kenburns-h264",
+                    duration_ms=max(1, int((time.perf_counter() - start) * 1000)),
+                    cost_usd=0.0,
+                    source_asset_id=source_asset_id if effective_src else "",
+                    source_image_url=source_image_url if effective_src else "",
+                    generation_mode=gen_mode_sim,
+                )
+        if progress_cb:
+            progress_cb(100, "已完成")
+        cost = CostItem(
+            stage="video",
+            provider="mock-video",
+            model=asset.model_used if asset else model_name,
+            cost_usd=0.0,
+            duration_ms=max(1, int((time.perf_counter() - start) * 1000)),
+            is_mock=True,
+        )
+        return asset, cost
 
     first_frame_url: str | None = None
     if effective_src is not None:

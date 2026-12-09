@@ -38,6 +38,7 @@ from ecom_core.models import (
     VisualBrief,
 )
 from ecom_core.shopify_adapter import ShopifyAdapter
+from ecom_core.supplier_service import ensure_quotes_for_product, get_primary_supplier_for_product
 
 _ORIG_QUERY_VIDEO_TASK_REMOTE = query_video_task_remote
 
@@ -221,6 +222,13 @@ def run_sourcing_step(
         refresh_product_compliance(ctx, llm_status="green", llm_reason="全自动选品初筛通过")
         ctx.status = "sourcing_done"
         ledger.save_product(ctx)
+        ensure_quotes_for_product(
+            ctx.product_id,
+            raw_title=ctx.raw_title,
+            category=ctx.category,
+            estimated_cost_usd=ctx.sourcing.estimated_cost_usd,
+            auto_confirm_primary=False,
+        )
         return ctx
 
     evidence_brief = "\n".join(f"- {ev.title} ({ev.url})" for ev in evidences[:3])
@@ -307,6 +315,13 @@ def run_sourcing_step(
     )
     ctx.status = "sourcing_done"
     ledger.record_cost(ctx, cost)
+    ensure_quotes_for_product(
+        ctx.product_id,
+        raw_title=ctx.raw_title,
+        category=ctx.category,
+        estimated_cost_usd=ctx.sourcing.estimated_cost_usd,
+        auto_confirm_primary=False,
+    )
     return ctx
 
 
@@ -1150,6 +1165,12 @@ def run_publish_step(
         if ctx.sourcing.compliance_status == "red":
             hits = "、".join(ctx.sourcing.compliance_hits) if ctx.sourcing.compliance_hits else "高危风险词"
             msg = f"合规拦截：检测到侵权或医疗违禁词（{hits}），已禁止上架。请修正标题或卖点后重试。"
+            ctx.human_error_message = msg
+            ledger.save_product(ctx)
+            raise ValueError(msg)
+        primary_sup = get_primary_supplier_for_product(ctx.product_id)
+        if not primary_sup:
+            msg = "供应链门禁拦截：尚未确认主供应商，请先在审核台「供应链」页签完成比价并设为主供应商后再上架。"
             ctx.human_error_message = msg
             ledger.save_product(ctx)
             raise ValueError(msg)

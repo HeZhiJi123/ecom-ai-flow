@@ -109,7 +109,20 @@ def test_self_hosted_commerce_e2e() -> None:
         loc_prod = r_loc.json()
         assert "de" in loc_prod["localized_listings"] and "ja" in loc_prod["localized_listings"]
 
-        # 5. 上架自研商城 -> 状态变为 published 且返回 /store/products/{pid}
+        # 5. 未锁主供应商前应被供应链门禁 400 拦截 -> 锁定主供应商后成功上架自研商城
+        r_sup_gate = client.post(
+            f"/api/products/{pid}/publish",
+            json={"publish_immediately": True, "channel": "self_hosted"},
+        )
+        assert r_sup_gate.status_code == 400, r_sup_gate.text
+        assert "供应链门禁拦截" in r_sup_gate.json()["detail"]
+
+        quotes = client.get(f"/api/products/{pid}/suppliers").json()["quotes"]
+        assert client.post(
+            f"/api/products/{pid}/suppliers/confirm",
+            json={"quote_id": quotes[0]["quote_id"], "role": "primary"},
+        ).status_code == 200
+
         r_pub = client.post(
             f"/api/products/{pid}/publish",
             json={"publish_immediately": True, "channel": "self_hosted"},
@@ -200,9 +213,9 @@ def test_self_hosted_commerce_e2e() -> None:
         assert r_sc.status_code == 200 and r_sj.status_code == 200
 
         static_root = Path(__file__).resolve().parent.parent / "ops_dashboard" / "static"
-        for js_name in ("app.js", "store.js"):
-            chk = subprocess.run(["node", "--check", str(static_root / js_name)], capture_output=True, text=True, encoding="utf-8")
-            assert chk.returncode == 0, f"{js_name} syntax error: {chk.stderr}"
+        for js_path in [static_root / "store.js", *sorted((static_root / "js").glob("*.js"))]:
+            chk = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True, encoding="utf-8")
+            assert chk.returncode == 0, f"{js_path.name} syntax error: {chk.stderr}"
 
         store_bundle = f"{r_sh.text}\n{r_sc.text}\n{r_sj.text}"
         assert not re.search(r"https?://", store_bundle, re.I), "Storefront static files must have zero external URLs"

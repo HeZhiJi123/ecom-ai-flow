@@ -207,6 +207,8 @@ class ProductContext(BaseModel):
     raw_title: str = ""
     raw_description: str = ""
     raw_price_usd: float = 0.0
+    category: str = "通用精品"
+    source_type: str = "sim"
     original_images: list[str] = Field(default_factory=list)
 
     # 选品评估

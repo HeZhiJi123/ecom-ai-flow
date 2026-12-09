@@ -1,5 +1,6 @@
 const LOCALE_KEY = 'nova_store_locale_v1';
 const BAG_KEY = 'nova_store_bag_v1';
+const SESSION_KEY = 'nova_store_session_v1';
 
 const LOCALE_CONF = {
   en: {
@@ -22,6 +23,10 @@ const LOCALE_CONF = {
     returnTag: '30-Day Returns',
     secureTag: 'Secure Checkout',
     subtotal: 'Subtotal',
+    discountLabel: 'Discount',
+    totalLabel: 'Total',
+    couponPh: 'Promo code (e.g. WELCOME10)',
+    couponApply: 'Apply',
     placeOrder: 'Place Demo Order',
     emptyBag: 'Your shopping bag is empty',
     unavailableTitle: 'Product Unavailable',
@@ -30,6 +35,12 @@ const LOCALE_CONF = {
     emailPh: 'Email address',
     orderConfirmed: 'Order Confirmed',
     viewOpsOrders: 'View Order & ROI in OPS ↗',
+    trackLabel: 'Track',
+    trackTitle: 'Track Your Shipment',
+    trackPlaceholder: 'Enter Order ID (ORD-...) or Tracking No. (YT...)',
+    trackBtn: 'Track Package',
+    trackShipmentCta: 'Track Package ↗',
+    trackingNoLabel: 'Tracking No.',
     inStockFmt: '{n} in stock',
     lowStockFmt: 'Low stock · Only {n} left',
     soldOut: 'Sold Out',
@@ -54,6 +65,10 @@ const LOCALE_CONF = {
     returnTag: '30 Tage Rückgabe',
     secureTag: 'Sicherer Checkout',
     subtotal: 'Zwischensumme',
+    discountLabel: 'Rabatt',
+    totalLabel: 'Gesamt',
+    couponPh: 'Gutscheincode (z. B. WELCOME10)',
+    couponApply: 'Einlösen',
     placeOrder: 'Bestellung aufgeben',
     emptyBag: 'Ihr Warenkorb ist leer',
     unavailableTitle: 'Produkt nicht verfügbar',
@@ -62,6 +77,12 @@ const LOCALE_CONF = {
     emailPh: 'E-Mail-Adresse',
     orderConfirmed: 'Bestellung bestätigt',
     viewOpsOrders: 'Bestellung & ROI im OPS ansehen ↗',
+    trackLabel: 'Sendung',
+    trackTitle: 'Sendungsverfolgung',
+    trackPlaceholder: 'Bestell-ID (ORD-...) oder Sendungsnr. (YT...)',
+    trackBtn: 'Prüfen',
+    trackShipmentCta: 'Sendung verfolgen ↗',
+    trackingNoLabel: 'Sendungsnr.',
     inStockFmt: '{n} auf Lager',
     lowStockFmt: 'Nur noch {n} Stück',
     soldOut: 'Ausverkauft',
@@ -86,6 +107,10 @@ const LOCALE_CONF = {
     returnTag: '30日間返品保証',
     secureTag: '安心決済',
     subtotal: '小計',
+    discountLabel: '割引',
+    totalLabel: '合計',
+    couponPh: 'クーポンコード (例: WELCOME10)',
+    couponApply: '適用',
     placeOrder: 'デモ注文を確定する',
     emptyBag: 'カートに商品がありません',
     unavailableTitle: '商品は公開されていません',
@@ -94,6 +119,12 @@ const LOCALE_CONF = {
     emailPh: 'メールアドレス',
     orderConfirmed: 'ご注文が完了しました',
     viewOpsOrders: '管理画面で注文と ROI を確認 ↗',
+    trackLabel: '配送状況',
+    trackTitle: '配送状況の確認',
+    trackPlaceholder: '注文番号 (ORD-...) または追跡番号 (YT...)',
+    trackBtn: '照会',
+    trackShipmentCta: '配送状況を見る ↗',
+    trackingNoLabel: '追跡番号',
     inStockFmt: '在庫あり ({n})',
     lowStockFmt: '残りわずか ({n})',
     soldOut: '在庫切れ',
@@ -119,6 +150,51 @@ let pdpQty = 1;
 let storeQuery = '';
 let lastOrders = [];
 let isSubmittingOrder = false;
+let appliedCoupon = null;
+let couponInputDraft = '';
+let trackMode = false;
+let trackQuery = '';
+let trackResult = null;
+let hasSentVisit = false;
+
+function getStoreSessionId() {
+  try {
+    let sid = localStorage.getItem(SESSION_KEY);
+    if (!sid) {
+      sid = 'sess-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+      localStorage.setItem(SESSION_KEY, sid);
+    }
+    return sid;
+  } catch (_) {
+    return 'sess-guest';
+  }
+}
+
+function getAttributionMeta() {
+  const qs = new URLSearchParams(location.search);
+  return {
+    channel: qs.get('utm_source') || 'organic_seo',
+    campaign_id: qs.get('campaign_id') || '',
+  };
+}
+
+function trackStoreEvent(stage, productId = '', valueUsd = 0) {
+  try {
+    const attr = getAttributionMeta();
+    fetch('/api/store/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stage,
+        product_id: productId || '',
+        session_id: getStoreSessionId(),
+        channel: attr.channel,
+        campaign_id: attr.campaign_id,
+        value_usd: Number(valueUsd || 0),
+      }),
+    }).catch(() => {});
+  } catch (_) {}
+}
 
 let bagItems = [];
 try {
@@ -200,6 +276,8 @@ function syncNavLocaleUI() {
   if (searchEl) searchEl.placeholder = conf.searchPlaceholder;
   const bagLbl = document.getElementById('bagLabel');
   if (bagLbl) bagLbl.textContent = conf.bagLabel;
+  const trBtn = document.getElementById('trackOrderNavBtn');
+  if (trBtn) trBtn.textContent = conf.trackLabel;
   renderBagTrigger();
 }
 
@@ -215,13 +293,15 @@ async function setStoreLocale(loc) {
 }
 
 function navigateHome() {
-  if (location.pathname !== '/store') {
+  trackMode = false;
+  if (location.pathname !== '/store' || location.search.includes('track=')) {
     history.pushState({}, '', '/store');
   }
   loadCurrentRoute();
 }
 
 function navigateToProduct(pid) {
+  trackMode = false;
   const url = `/store/products/${encodeURIComponent(pid)}`;
   if (location.pathname !== url) {
     history.pushState({}, '', url);
@@ -229,6 +309,16 @@ function navigateToProduct(pid) {
   selectedMediaIdx = 0;
   pdpQty = 1;
   loadCurrentRoute();
+}
+
+function navigateTrack(initialQuery = '') {
+  trackMode = true;
+  if (initialQuery) trackQuery = initialQuery;
+  toggleBagDrawer(false);
+  const url = trackQuery ? `/store?track=${encodeURIComponent(trackQuery)}` : '/store?track=1';
+  history.pushState({}, '', url);
+  renderTrackView();
+  if (initialQuery) fetchTrackLookup(initialQuery);
 }
 
 window.addEventListener('popstate', () => {
@@ -239,18 +329,28 @@ window.addEventListener('popstate', () => {
 
 function onStoreSearch(val) {
   storeQuery = val.trim();
-  if (!getRouteProductId()) {
+  if (!getRouteProductId() && !trackMode) {
     loadStoreList();
   }
 }
 
 function onStoreSearchKey(e) {
-  if (e.key === 'Enter' && getRouteProductId()) {
+  if (e.key === 'Enter' && (getRouteProductId() || trackMode)) {
     navigateHome();
   }
 }
 
 async function loadCurrentRoute() {
+  const qs = new URLSearchParams(location.search);
+  const trParam = qs.get('track');
+  if (trParam) {
+    trackMode = true;
+    if (trParam !== '1') trackQuery = trParam;
+    renderTrackView();
+    if (trackQuery) await fetchTrackLookup(trackQuery);
+    return;
+  }
+  trackMode = false;
   const pid = getRouteProductId();
   if (pid) await loadStoreDetail(pid);
   else await loadStoreList();
@@ -265,10 +365,92 @@ async function loadStoreList() {
     const res = await fetch(`/api/store/products?${qs.toString()}`);
     const data = await res.json();
     storeProducts = data.products || [];
+    if (!hasSentVisit) {
+      hasSentVisit = true;
+      trackStoreEvent('click', '');
+    }
     renderStoreGrid(conf);
   } catch (err) {
     main.innerHTML = `<div class="empty-store"><h2>Error</h2><p>${escapeHtml(err.message)}</p></div>`;
   }
+}
+
+function renderTrackView() {
+  const main = document.getElementById('storeMain');
+  const conf = t();
+  const r = trackResult;
+  const resultHtml = r ? (
+    r.error ? `<div class="empty-store" style="padding:36px 20px;"><p style="color:var(--s-danger);">${escapeHtml(r.error)}</p></div>` : `
+      <div class="track-card">
+        <div class="track-head">
+          <div>
+            <div style="font-size:12px;color:var(--s-muted);">${escapeHtml(r.carrier || 'Express')} · ${escapeHtml(r.order_id)}</div>
+            <h2 style="margin:4px 0 0;font-size:18px;">${escapeHtml(r.tracking_no)}</h2>
+            <div style="font-size:13px;color:var(--s-text-soft);margin-top:4px;">${escapeHtml(r.product_title)} × ${Number(r.quantity || 1)} · ${escapeHtml(r.destination_country || r.shipping_country || '')}</div>
+          </div>
+          <div style="text-align:right;">
+            <span class="stock-pill ok">${escapeHtml(r.status_label || r.status)}</span>
+            <div class="tabular" style="font-size:13px;font-weight:700;margin-top:6px;">${Number(r.progress_pct || 0)}%</div>
+          </div>
+        </div>
+        <div class="track-bar"><div class="track-bar-fill" style="width:${Number(r.progress_pct || 0)}%;"></div></div>
+        <div class="track-timeline">
+          ${(r.events || []).slice().reverse().map(ev => `
+            <div class="track-step">
+              <div class="track-step-dot"></div>
+              <div class="track-step-body">
+                <div style="display:flex;justify-content:space-between;gap:8px;">
+                  <strong>${escapeHtml(ev.status_label || ev.status)}</strong>
+                  <span class="tabular" style="font-size:11.5px;color:var(--s-muted);">${escapeHtml(String(ev.created_at || ev.ts || '').replace('T', ' ').slice(0, 16))}</span>
+                </div>
+                ${ev.location ? `<div style="font-size:12px;color:var(--s-accent);margin-top:2px;">${escapeHtml(ev.location)}</div>` : ''}
+                ${ev.memo ? `<div style="font-size:12px;color:var(--s-text-soft);margin-top:2px;">${escapeHtml(ev.memo)}</div>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `
+  ) : '';
+
+  main.innerHTML = `
+    <div class="breadcrumb">
+      <a class="back-link" href="/store" onclick="event.preventDefault(); navigateHome()">${ICON_BACK}<span>${conf.backText}</span></a>
+    </div>
+    <section class="store-hero">
+      <div>
+        <div class="hero-kicker"><span class="hero-dot"></span><span>LOGISTICS TRACKING</span></div>
+        <h1 class="hero-title">${conf.trackTitle}</h1>
+      </div>
+    </section>
+    <div class="track-search-bar">
+      <input id="trackLookupInput" class="ck-input" type="text" value="${escapeHtml(trackQuery)}" placeholder="${conf.trackPlaceholder}" onkeydown="if(event.key==='Enter') submitTrackLookup()" />
+      <button type="button" class="quick-add-btn" style="padding:0 20px;height:38px;" onclick="submitTrackLookup()">${conf.trackBtn}</button>
+    </div>
+    ${resultHtml}
+  `;
+}
+
+async function submitTrackLookup() {
+  const val = (document.getElementById('trackLookupInput')?.value || '').trim();
+  if (!val) return showStoreToast('Please enter Order ID or Tracking No.', true);
+  trackQuery = val;
+  await fetchTrackLookup(val);
+}
+
+async function fetchTrackLookup(q) {
+  try {
+    const res = await fetch(`/api/store/track?q=${encodeURIComponent(q)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      trackResult = { error: data.detail || 'Shipment not found' };
+    } else {
+      trackResult = data;
+    }
+  } catch (err) {
+    trackResult = { error: err.message };
+  }
+  renderTrackView();
 }
 
 function renderStockBadge(p) {
@@ -353,6 +535,7 @@ async function loadStoreDetail(pid) {
     }
     currentDetail = await res.json();
     if (selectedMediaIdx >= (currentDetail.media || []).length) selectedMediaIdx = 0;
+    trackStoreEvent('view', currentDetail.product_id, currentDetail.price_usd || 0);
     renderStoreDetail();
   } catch (err) {
     main.innerHTML = `<div class="empty-store"><h2>Error</h2><p>${escapeHtml(err.message)}</p></div>`;
@@ -478,6 +661,7 @@ function addItemToBag(prod, qty) {
     });
   }
   saveBag();
+  trackStoreEvent('add_to_cart', prod.product_id, Number(prod.price_usd || 0) * qty);
   renderBagDrawer();
   toggleBagDrawer(true);
 }
@@ -551,8 +735,10 @@ function renderBagDrawer() {
           ${ICON_CHECK}<span>${conf.orderConfirmed}</span>
         </div>
         <div class="tabular" style="font-size:12.5px;color:var(--s-text);">Order ID: <strong>${escapeHtml(o.order_id)}</strong></div>
+        ${o.tracking_no ? `<div class="tabular" style="font-size:12.5px;color:var(--s-accent);">${conf.trackingNoLabel}: <strong>${escapeHtml(o.tracking_no)}</strong></div>` : ''}
         <div style="font-size:12.5px;color:var(--s-text-soft);">${escapeHtml(o.product_title)} × ${o.quantity}</div>
         <div class="tabular" style="font-size:13px;font-weight:700;">${formatStorePrice(o.total_usd)}</div>
+        ${o.tracking_no ? `<button type="button" class="quick-add-btn" style="align-self:flex-start;margin-top:4px;" onclick="navigateTrack('${escapeHtml(o.tracking_no)}')">${conf.trackShipmentCta}</button>` : ''}
       </div>
     `).join('');
     footEl.innerHTML = `
@@ -564,6 +750,7 @@ function renderBagDrawer() {
   }
 
   if (!bagItems.length) {
+    appliedCoupon = null;
     bodyEl.innerHTML = `<div style="padding:48px 10px;text-align:center;color:var(--s-muted);">${conf.emptyBag}</div>`;
     footEl.innerHTML = '';
     return;
@@ -588,14 +775,30 @@ function renderBagDrawer() {
   `).join('');
 
   const subtotalUsd = bagItems.reduce((s, it) => s + Number(it.price_usd || 0) * Number(it.quantity || 0), 0);
+  const discountUsd = (appliedCoupon && appliedCoupon.valid) ? Number(appliedCoupon.discount_usd || 0) : 0;
+  const finalUsd = Math.max(0.5, subtotalUsd - discountUsd);
   const countries = ['United States', 'Germany', 'Japan', 'United Kingdom', 'Canada'];
   const cOpts = countries.map(c => `<option value="${c}" ${c === conf.defaultCountry ? 'selected' : ''}>${c}</option>`).join('');
 
   footEl.innerHTML = `
+    <div class="coupon-bar">
+      <input id="ckCouponCode" class="ck-input" type="text" value="${escapeHtml(couponInputDraft)}" placeholder="${conf.couponPh}" oninput="couponInputDraft = this.value" />
+      <button type="button" class="quick-add-btn" onclick="applyStoreCoupon()">${conf.couponApply}</button>
+    </div>
     <div class="subtotal-row">
       <span>${conf.subtotal}</span>
       <span class="tabular">${formatStorePrice(subtotalUsd)}</span>
     </div>
+    ${discountUsd > 0 ? `
+      <div class="subtotal-row" style="font-size:13px;color:var(--s-accent);">
+        <span>${conf.discountLabel} (${escapeHtml(appliedCoupon.code)})</span>
+        <span class="tabular">-${formatStorePrice(discountUsd)}</span>
+      </div>
+      <div class="subtotal-row">
+        <span>${conf.totalLabel}</span>
+        <span class="tabular">${formatStorePrice(finalUsd)}</span>
+      </div>
+    ` : ''}
     <div class="checkout-grid">
       <input id="ckName" class="ck-input" type="text" value="Alex Morgan" placeholder="${conf.namePh}" />
       <select id="ckCountry" class="ck-input">${cOpts}</select>
@@ -605,6 +808,36 @@ function renderBagDrawer() {
       ${isSubmittingOrder ? '...' : conf.placeOrder}
     </button>
   `;
+}
+
+async function applyStoreCoupon() {
+  const code = (document.getElementById('ckCouponCode')?.value || couponInputDraft || '').trim().toUpperCase();
+  couponInputDraft = code;
+  if (!code) {
+    appliedCoupon = null;
+    renderBagDrawer();
+    return;
+  }
+  const subtotalUsd = bagItems.reduce((s, it) => s + Number(it.price_usd || 0) * Number(it.quantity || 0), 0);
+  try {
+    const res = await fetch('/api/store/coupons/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, subtotal_usd: subtotalUsd }),
+    });
+    const data = await res.json();
+    if (!data.valid) {
+      appliedCoupon = null;
+      showStoreToast(data.reason || 'Invalid coupon code', true);
+    } else {
+      appliedCoupon = data;
+      showStoreToast(`${data.code} applied (-$${Number(data.discount_usd || 0).toFixed(2)})`);
+    }
+  } catch (err) {
+    appliedCoupon = null;
+    showStoreToast(err.message, true);
+  }
+  renderBagDrawer();
 }
 
 async function submitStoreOrder() {
@@ -617,9 +850,14 @@ async function submitStoreOrder() {
   }
   isSubmittingOrder = true;
   renderBagDrawer();
+  const attr = getAttributionMeta();
+  const sessId = getStoreSessionId();
+  const couponToUse = (appliedCoupon && appliedCoupon.valid) ? appliedCoupon.code : '';
   const created = [];
   try {
-    for (const it of bagItems) {
+    trackStoreEvent('checkout', bagItems[0].product_id, 0);
+    for (let idx = 0; idx < bagItems.length; idx += 1) {
+      const it = bagItems[idx];
       const res = await fetch('/api/store/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -630,6 +868,10 @@ async function submitStoreOrder() {
           customer_name: name,
           customer_email: email,
           shipping_country: country,
+          coupon_code: idx === 0 ? couponToUse : '',
+          session_id: sessId,
+          channel: attr.channel,
+          campaign_id: attr.campaign_id,
         }),
       });
       const data = await res.json();
@@ -640,6 +882,8 @@ async function submitStoreOrder() {
     }
     lastOrders = created;
     bagItems = [];
+    appliedCoupon = null;
+    couponInputDraft = '';
     saveBag();
     isSubmittingOrder = false;
     renderBagDrawer();

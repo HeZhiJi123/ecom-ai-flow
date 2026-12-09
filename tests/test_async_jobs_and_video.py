@@ -170,15 +170,21 @@ def test_async_jobs_and_ui() -> None:
         jobs = client.get("/api/jobs").json()
         assert len(jobs) >= 5
 
-        # 分别校验拆分后的 HTML / CSS / JS 静态资源路由
+        # 分别校验拆分后的 HTML / CSS / 模块化 JS 静态资源路由
+        js_modules = ["core.js", "overview.js", "sourcing.js", "growth.js", "fulfillment.js", "erp.js", "system.js"]
         r_html = client.get("/")
         r_css = client.get("/static/style.css")
-        r_js = client.get("/static/app.js")
         assert r_html.status_code == 200
         assert r_css.status_code == 200
-        assert r_js.status_code == 200
-        html, css, js = r_html.text, r_css.text, r_js.text
-        assert '/static/style.css' in html and '/static/app.js' in html
+        html, css = r_html.text, r_css.text
+        js_parts = []
+        for mod in js_modules:
+            r_mod = client.get(f"/static/js/{mod}")
+            assert r_mod.status_code == 200, f"Missing module {mod}"
+            assert f"/static/js/{mod}" in html
+            js_parts.append(r_mod.text)
+        js = "\n".join(js_parts)
+        assert "/static/style.css" in html
         combined = f"{html}\n{css}\n{js}"
 
         for marker in [
@@ -224,9 +230,10 @@ def test_async_jobs_and_ui() -> None:
         for bad in ["📊", "✨", "✅", "⚙️", "🧩", "🔄", "🎬"]:
             assert bad not in combined, f"Unexpected emoji {bad}"
 
-        app_js_path = Path(__file__).resolve().parent.parent / "ops_dashboard" / "static" / "app.js"
-        res = subprocess.run(["node", "--check", str(app_js_path)], capture_output=True, text=True, encoding="utf-8")
-        assert res.returncode == 0, res.stderr
+        js_dir = Path(__file__).resolve().parent.parent / "ops_dashboard" / "static" / "js"
+        for mod in js_modules:
+            res = subprocess.run(["node", "--check", str(js_dir / mod)], capture_output=True, text=True, encoding="utf-8")
+            assert res.returncode == 0, f"{mod}: {res.stderr}"
 
         m_order = re.search(r"const STAGE_ORDER = \[.*?\];", js)
         m_agg = re.search(r"function aggregateStageCosts\(costs\) \{.*?\n\}", js, re.S)

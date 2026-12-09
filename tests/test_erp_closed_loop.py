@@ -87,6 +87,18 @@ def test_erp_closed_loop() -> None:
                 }
             },
         )
+        r_custom_sup = client.post(
+            f"/api/products/{pid}/suppliers/custom",
+            json={
+                "name": "测试直供精密厂",
+                "region": "广东·深圳",
+                "unit_cost_usd": 10.0,
+                "moq": 20,
+                "lead_time_days": 5,
+                "set_primary": True,
+            },
+        )
+        assert r_custom_sup.status_code == 200, r_custom_sup.text
         r_pub = client.post(
             f"/api/products/{pid}/publish",
             json={"publish_immediately": True, "channel": "self_hosted"},
@@ -190,6 +202,8 @@ def test_erp_closed_loop() -> None:
         # 订单2: $50  (COGS=$10, 物流=$4.5, 收单=50*3%+0.3=$1.8) -> 净贡献 = 33.7
         # 合计营收增量=$150.0, COGS增量=$30.0, 物流增量=$13.5, 收单增量=$5.1, 采购现金=10*po_qty
         ov = client.get("/api/erp/overview").json()
+        auto_po = next(po for po in ov["purchase_orders"] if po["po_id"] == po_id)
+        assert auto_po["supplier_name"] == "测试直供精密厂"
         after_fin = ov["finance"]
         assert round(after_fin["revenue_usd"] - before_fin["revenue_usd"], 2) == 150.0
         assert round(after_fin["cogs_usd"] - before_fin["cogs_usd"], 2) == 30.0
@@ -212,7 +226,11 @@ def test_erp_closed_loop() -> None:
         assert ord1["order_id"] in csv_text and po_id in csv_text
 
         # 8. 防回潮断言：点击订单行应打开订单业财详情弹窗，禁止把 renderOrdersPage 跳转审核页
-        app_js = (Path(__file__).resolve().parent.parent / "ops_dashboard" / "static" / "app.js").read_text(encoding="utf-8")
+        static_root = Path(__file__).resolve().parent.parent / "ops_dashboard" / "static"
+        app_js = "\n".join(
+            (static_root / "js" / f"{m}.js").read_text(encoding="utf-8")
+            for m in ("core", "overview", "sourcing", "growth", "fulfillment", "erp", "system")
+        )
         assert "function openOrderModal(" in app_js
         m_ord_fn = re.search(r"function renderOrdersPage\(\) \{.*?\n\}", app_js, re.S)
         assert m_ord_fn, "renderOrdersPage missing"

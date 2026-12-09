@@ -53,7 +53,19 @@ def test_full_mvp_pipeline() -> None:
         draft_shopify_id = draft_data["shopify_product_id"]
         assert draft_shopify_id
 
-        # 4b. 运营再点击「上架」：应复用同一 Shopify 商品 ID 转正为 published 并返回前台链接
+        # 4b. 供应链硬门禁拦截校验 -> 锁定主供应商 -> 转正为 published 并返回前台链接
+        r_gate_block = client.post(f"/api/products/{pid}/publish", json={"publish_immediately": True})
+        assert r_gate_block.status_code == 400, r_gate_block.text
+        assert "供应链门禁拦截" in r_gate_block.json()["detail"]
+
+        quotes = client.get(f"/api/products/{pid}/suppliers").json()["quotes"]
+        assert len(quotes) >= 1
+        r_sup_ok = client.post(
+            f"/api/products/{pid}/suppliers/confirm",
+            json={"quote_id": quotes[0]["quote_id"], "role": "primary"},
+        )
+        assert r_sup_ok.status_code == 200, r_sup_ok.text
+
         r3_pub = client.post(f"/api/products/{pid}/publish", json={"publish_immediately": True})
         assert r3_pub.status_code == 200, r3_pub.text
         pub_data = r3_pub.json()

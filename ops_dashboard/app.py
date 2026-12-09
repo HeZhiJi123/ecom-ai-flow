@@ -1,13 +1,18 @@
 """运营审核、自研独立站前台与可观测看板服务（FastAPI + 原生静态双端工作台）。"""
 
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
 import io
+import json
 from pathlib import Path
 import re
+import shutil
 from typing import Any, Literal
 import uuid
 
 from fastapi import Body, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
@@ -15,7 +20,30 @@ from pydantic import BaseModel
 from ecom_core.commerce_rules import SUPPORTED_LOCALES, calculate_profit_metrics
 from ecom_core.config import get_settings, is_offline_demo_mode, set_offline_demo_mode
 from ecom_core.cost_tracker import EcomLedger
+from ecom_core.crm_service import (
+    create_coupon,
+    get_crm_overview,
+    record_traffic_event,
+    trigger_abandoned_cart_recovery,
+    validate_coupon,
+)
+from ecom_core.data_sources import fetch_hybrid_sourcing_candidates, find_cached_category_image, render_studio_product_image
+from ecom_core.db import close_db_connections, ensure_schema, get_conn
 from ecom_core.erp_service import ErpService, assert_role
+from ecom_core.fulfillment_service import (
+    advance_shipment,
+    list_shipments,
+    process_rma_refund,
+    resolve_shipment_exception,
+    track_order_or_shipment,
+)
+from ecom_core.growth_engine import (
+    apply_roas_guardrails,
+    get_growth_overview,
+    launch_campaigns_for_product,
+    update_campaign_budget,
+    update_campaign_status,
+)
 from ecom_core.job_manager import (
     get_job,
     list_jobs,
@@ -24,6 +52,12 @@ from ecom_core.job_manager import (
     submit_redraw_job,
     submit_rework_job,
     submit_video_job,
+)
+from ecom_core.job_queue import (
+    publish_event,
+    recover_interrupted_jobs,
+    subscribe_events,
+    unsubscribe_events,
 )
 from ecom_core.memory_service import StoreMemoryService
 from ecom_core.models import PricingConfig, ProductContext, StoreOrder
@@ -41,27 +75,143 @@ from ecom_core.pipeline import (
     suggest_media_prompts,
     sync_pending_video_tasks,
 )
-from ecom_core.workflow_runner import inspect_active_flow
+from ecom_core.sim_engine import (
+    batch_generate_products,
+    feedback_performance_to_memory,
+    get_clock_state,
+    import_public_crossborder_dataset,
+    run_full_chain_stress,
+    run_simulation_days,
+    run_single_tick,
+    set_clock_state,
+    sim_clock_loop,
+)
+from ecom_core.supplier_service import (
+    add_custom_supplier_quote,
+    confirm_product_supplier,
+    create_supplier,
+    get_product_supply_chain,
+    list_suppliers_directory,
+    update_sample_status,
+)
+from ecom_core.workflow_runner import export_flow_json, inspect_active_flow
 
-app = FastAPI(title="跨境电商 AI 工作台与自研独立站", version="0.5.0")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    ensure_schema()
+    recover_interrupted_jobs()
+    clock_task = asyncio.create_task(sim_clock_loop())
+    try:
+        yield
+    finally:
+        clock_task.cancel()
+        try:
+            await clock_task
+        except asyncio.CancelledError:
+            pass
+        close_db_connections()
+
+
+app = FastAPI(title="跨境电商 AI 工作台与自研独立站", version="2.0.0", lifespan=_lifespan)
 
 settings = get_settings()
 media_root = Path(settings.media_storage_dir)
 media_root.mkdir(parents=True, exist_ok=True)
 static_dir = Path(__file__).resolve().parent / "static"
 
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+_STATIC_ASSET_RE = re.compile(r'(/static/[^"\']+\.(?:css|js))(?:\?[^"\']*)?')
+_asset_ver_cache: dict[str, tuple[int, int, str]] = {}
+
+
+class _VersionedStaticFiles(StaticFiles):
+    """强制静态资源走 ETag 协商校验，禁止长期强缓存旧版 JS/CSS。"""
+
+    async def get_response(self, path: str, scope: dict[str, Any]) -> Response:
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return resp
+
+
+def _static_asset_version(rel_url: str) -> str:
+    rel_path = rel_url.removeprefix("/static/").lstrip("/")
+    target = (static_dir / rel_path).resolve()
+    if not target.is_relative_to(static_dir.resolve()) or not target.is_file():
+        return "0"
+    st = target.stat()
+    cached = _asset_ver_cache.get(rel_path)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    digest = hashlib.sha1(f"{st.st_mtime_ns}:{st.st_size}".encode("ascii")).hexdigest()[:10]
+    _asset_ver_cache[rel_path] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _render_versioned_html(filename: str) -> HTMLResponse:
+    """读取静态 HTML 入口，为所有 CSS/JS 引用注入文件指纹 ?v=hash 并禁强缓存。"""
+    raw = (static_dir / filename).read_text(encoding="utf-8")
+    rendered = _STATIC_ASSET_RE.sub(
+        lambda m: f"{m.group(1)}?v={_static_asset_version(m.group(1))}",
+        raw,
+    )
+    return HTMLResponse(content=rendered, headers=_NO_STORE_HEADERS)
+
+
+@app.get("/static/app.js", include_in_schema=False)
+def legacy_app_js_redirect() -> Response:
+    """老版强缓存 HTML 兜底自愈引导：若仍请求旧版 app.js 则带时间戳刷新切到新版零白屏。"""
+    js = (
+        "(function(){"
+        "var p=new URLSearchParams(location.search);"
+        "if(!p.has('_v')){p.set('_v',String(Date.now()));"
+        "location.replace(location.pathname+'?'+p.toString()+location.hash);}"
+        "})();"
+    )
+    return Response(content=js, media_type="application/javascript; charset=utf-8", headers=_NO_STORE_HEADERS)
+
+
+app.mount("/static", _VersionedStaticFiles(directory=str(static_dir)), name="static")
 
 _MAX_REF_UPLOAD_BYTES = 8 * 1024 * 1024
 
 
 @app.get("/media/{file_path:path}")
 def get_media_file(file_path: str) -> FileResponse:
-    """按实时配置的媒体目录安全提供图片与视频文件（支持 Range 分段与测试隔离目录）。"""
+    """按实时配置的媒体目录安全提供图片与视频文件（支持 Range 分段与批量商品按需影棚主图渲染）。"""
     base = Path(get_settings().media_storage_dir).resolve()
-    target = (base / file_path.lstrip("/")).resolve()
-    if not target.is_relative_to(base) or not target.is_file():
+    rel_clean = file_path.lstrip("/")
+    target = (base / rel_clean).resolve()
+    if not target.is_relative_to(base):
         raise HTTPException(status_code=404, detail="媒体文件不存在")
+    if not target.is_file():
+        rel_parts = Path(rel_clean).parts
+        if len(rel_parts) == 2 and rel_parts[1] in {"hero.png", "hero.jpg"}:
+            pid = rel_parts[0]
+            row = get_conn().execute(
+                "SELECT raw_title, category, selling_price_usd FROM products WHERE product_id = ? LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if row:
+                cat_str = str(row["category"] or "智能家居")
+                cached_real = find_cached_category_image(cat_str, seed_index=abs(hash(pid)))
+                if cached_real is not None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cached_real, target)
+                else:
+                    render_studio_product_image(
+                        save_path=target,
+                        title=str(row["raw_title"] or pid),
+                        category=cat_str,
+                        price_usd=float(row["selling_price_usd"] or 49.9),
+                    )
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="媒体文件不存在")
     return FileResponse(target)
 
 
@@ -187,6 +337,96 @@ class StoreOrderRequest(BaseModel):
     customer_name: str
     customer_email: str
     shipping_country: str = "United States"
+    coupon_code: str = ""
+    campaign_id: str = ""
+    channel: str = "direct"
+    session_id: str = ""
+
+
+class HybridFetchRequest(BaseModel):
+    niche: str = ""
+    count: int = 6
+    allow_live: bool = True
+
+
+class BatchGenerateRequest(BaseModel):
+    count: int = 12
+    niche: str = ""
+    auto_publish: bool = True
+    auto_campaign: bool = True
+
+
+class PublicDatasetImportRequest(BaseModel):
+    product_count: int = 16
+    days: int = 30
+
+
+class CampaignCreateRequest(BaseModel):
+    product_id: str
+    channels: list[str] | None = None
+    daily_budget_usd: float | None = None
+    target_roas: float = 2.5
+
+
+class CampaignStatusRequest(BaseModel):
+    status: str
+
+
+class CampaignBudgetRequest(BaseModel):
+    daily_budget_usd: float
+
+
+class CouponCreateRequest(BaseModel):
+    code: str
+    discount_type: str = "pct"
+    discount_value: float = 10.0
+    min_order_usd: float = 0.0
+    max_uses: int = 200
+
+
+class CouponValidateRequest(BaseModel):
+    code: str
+    subtotal_usd: float
+
+
+class StoreEventRequest(BaseModel):
+    stage: str
+    product_id: str
+    session_id: str = ""
+    campaign_id: str = ""
+    channel: str = "direct"
+    customer_email: str = ""
+    value_usd: float = 0.0
+
+
+class ShipmentAdvanceRequest(BaseModel):
+    target_status: str | None = None
+    trigger_exception: bool = False
+    exception_reason: str = "申报品名核验补充资料"
+
+
+class ShipmentResolveRequest(BaseModel):
+    memo: str = "已完成补充申报，海关放行转入干线派送"
+
+
+class RmaRefundRequest(BaseModel):
+    reason: str = "买家申请七天无理由退货"
+    restock: bool = True
+
+
+class SimClockUpdateRequest(BaseModel):
+    mode: Literal["paused", "realtime", "fast"] = "paused"
+    speed_multiplier: int | None = None
+
+
+class SimAdvanceDaysRequest(BaseModel):
+    days: int = 30
+    ensure_campaigns: bool = True
+
+
+class SimStressRequest(BaseModel):
+    sku_count: int = 500
+    persist_to_live: bool = False
 
 
 class MemoryRuleCreateRequest(BaseModel):
@@ -217,7 +457,7 @@ class ErpInventoryUpdateRequest(BaseModel):
 class ErpPurchaseOrderCreateRequest(BaseModel):
     product_id: str
     qty: int = 20
-    supplier_name: str = "深圳智造优选供应链"
+    supplier_name: str = ""
 
 
 class ErpEmployeeCreateRequest(BaseModel):
@@ -225,6 +465,37 @@ class ErpEmployeeCreateRequest(BaseModel):
     department: str = "运营部"
     role: str = "ops"
     commission_pct: float = 5.0
+
+
+class SupplierConfirmRequest(BaseModel):
+    quote_id: str
+    role: Literal["primary", "backup"] = "primary"
+
+
+class SupplierSampleRequest(BaseModel):
+    sample_status: Literal["unrequested", "sampling", "passed", "failed"]
+    sample_note: str = ""
+
+
+class CustomSupplierQuoteRequest(BaseModel):
+    name: str
+    region: str
+    unit_cost_usd: float
+    moq: int = 50
+    lead_time_days: int = 7
+    certifications: str = "CE / RoHS"
+    contact_channel: str = ""
+    set_primary: bool = True
+
+
+class ErpSupplierCreateRequest(BaseModel):
+    name: str
+    region: str
+    specialty_category: str = "居家收纳"
+    certifications: str = "ISO9001"
+    lead_time_days: int = 7
+    moq: int = 50
+    contact_channel: str = ""
 
 
 def _serialize_product(p: ProductContext) -> dict[str, Any]:
@@ -243,6 +514,7 @@ def _serialize_product(p: ProductContext) -> dict[str, Any]:
         "total_cost_usd": p.total_cost_usd,
         "effective_selling_price_usd": selling_price,
         "profit_metrics": profit,
+        "supply_chain": get_product_supply_chain(p.product_id, ctx_or_none=p),
     }
 
 
@@ -250,6 +522,7 @@ def _serialize_store_product(
     p: ProductContext,
     locale: str = "en",
     erp: ErpService | None = None,
+    inv: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """序列化面向 C 端自研独立站的安全商品投影（严格隐藏内部成本与风控字段）。"""
     norm_locale = (locale or "en").strip().lower()
@@ -273,22 +546,28 @@ def _serialize_store_product(
         if a.preview_url
     ]
     images = [m["preview_url"] for m in media if m["asset_type"] == "image"]
-    if not images and p.original_images:
-        images = list(p.original_images[:1])
-        media.insert(0, {"asset_id": "orig_0", "asset_type": "image", "preview_url": p.original_images[0]})
+    if not images:
+        fallback_imgs = [a for a in p.generated_assets if a.asset_type == "image" and a.preview_url]
+        if fallback_imgs:
+            first_img = fallback_imgs[0]
+            images = [first_img.preview_url]
+            media.insert(0, {"asset_id": first_img.asset_id, "asset_type": "image", "preview_url": first_img.preview_url})
+        elif p.original_images:
+            images = list(p.original_images[:1])
+            media.insert(0, {"asset_id": "orig_0", "asset_type": "image", "preview_url": p.original_images[0]})
     videos = [m["preview_url"] for m in media if m["asset_type"] == "video"]
 
     price_usd = p.effective_selling_price_usd
     compare_at_price_usd = round(price_usd * 1.28, 2)
     available_locales = ["en"] + [k for k in ("de", "ja") if k in p.localized_listings]
 
-    inv = (erp or ErpService()).ensure_inventory_for_product(p)
-    stock_qty = int(inv["stock_qty"])
-    safety_stock = int(inv["safety_stock"])
+    inv_row = inv if inv is not None else (erp or ErpService()).ensure_inventory_for_product(p)
+    stock_qty = int(inv_row["stock_qty"])
+    safety_stock = int(inv_row["safety_stock"])
 
     return {
         "product_id": p.product_id,
-        "sku": inv["sku"],
+        "sku": inv_row["sku"],
         "stock_qty": stock_qty,
         "safety_stock": safety_stock,
         "in_stock": stock_qty > 0,
@@ -331,7 +610,8 @@ def api_system_status() -> dict[str, Any]:
         "self_store_url": "/store",
         "langflow_url": f"http://{cfg.langflow_host}:{cfg.langflow_port}/flow/{wf['flow_id']}",
         "workflow": {
-            "engine": "Langflow DAG",
+            "engine": "Native Async DAG v2",
+            "dag_mode": "native_async",
             "flow_id": wf["flow_id"],
             "flow_name": wf["flow_name"],
             "source": wf["source"],
@@ -349,14 +629,21 @@ def api_system_status() -> dict[str, Any]:
 
 @app.get("/api/workflow/active")
 def api_active_workflow() -> dict[str, Any]:
-    """返回当前生效的 Langflow 工作流画布拓扑与节点顺序，供前端动态渲染轨道。"""
+    """返回当前生效的原生工作流画布拓扑与节点顺序，供前端动态渲染轨道。"""
     cfg = get_settings()
     wf = inspect_active_flow()
     return {
         **wf,
-        "engine": "Langflow DAG",
+        "engine": "Native Async DAG v2",
+        "dag_mode": "native_async",
         "langflow_url": f"http://{cfg.langflow_host}:{cfg.langflow_port}/flow/{wf['flow_id']}",
     }
+
+
+@app.get("/api/workflow/export")
+def api_export_workflow() -> dict[str, Any]:
+    """只读导出 Langflow 标准 JSON 兼容画布拓扑。"""
+    return export_flow_json()
 
 
 @app.post("/api/system/offline-demo")
@@ -368,15 +655,44 @@ def api_toggle_offline_demo(req: OfflineDemoRequest) -> dict[str, Any]:
 
 @app.get("/api/metrics")
 def api_metrics() -> dict[str, Any]:
-    """获取运营看板顶部汇总指标。"""
+    """获取运营看板顶部汇总指标（纯 SQL 亚毫秒聚合）。"""
     return EcomLedger().get_ops_metrics()
 
 
+@app.get("/api/analytics/overview")
+def api_overview_analytics(days: int = 30) -> dict[str, Any]:
+    """获取概览页近 N 日趋势曲线、环比涨幅与品类/渠道收入构成。"""
+    return EcomLedger().get_overview_analytics(days=days)
+
+
 @app.get("/api/products")
-def api_list_products(status: str | None = None) -> list[dict[str, Any]]:
-    """获取商品队列列表（含单品成本与采纳率明细）。"""
-    items = EcomLedger().list_products(status=status)
+def api_list_products(
+    status: str | None = None,
+    view: str | None = None,
+    page: int | None = None,
+    page_size: int = 24,
+    q: str = "",
+    category: str = "",
+) -> Any:
+    """获取商品队列（支持 summary 关系投影极速分页，未传 view/page 时向下兼容全量明细列表）。"""
+    ledger = EcomLedger()
+    if view == "summary" or page is not None:
+        return ledger.list_product_summaries(
+            status=status,
+            q=q,
+            category=category,
+            page=page or 1,
+            page_size=page_size,
+        )
+    items = ledger.list_products(status=status)
     return [_serialize_product(p) for p in items]
+
+
+@app.get("/api/products/{product_id}")
+def api_get_product_detail(product_id: str) -> dict[str, Any]:
+    """按需加载单品完整全链路详情（仅在此接口读取 product_blobs 大 JSON）。"""
+    _, ctx = _get_product_or_404(product_id)
+    return _serialize_product(ctx)
 
 
 @app.post("/api/sourcing/discover")
@@ -566,14 +882,21 @@ def api_sync_video_tasks(product_id: str, req: SyncVideoTaskRequest | None = Non
 
 
 @app.get("/api/orders")
-def api_list_orders(limit: int = 100) -> dict[str, Any]:
-    """返回自研独立站真实订单与 ROI 汇总。"""
+def api_list_orders(
+    limit: int = 100,
+    page: int = 1,
+    include_metrics: bool = True,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """返回自研独立站真实订单、单笔净利拆解与全库经营摘要（支持分页与可选关闭重复 metrics）。"""
     ledger = EcomLedger()
-    orders = ledger.list_orders(limit=limit)
-    return {
-        "orders": [o.model_dump() for o in orders],
-        "metrics": ledger.get_ops_metrics(),
-    }
+    eff_limit = max(1, min(int(limit), 200))
+    offset = (max(1, int(page)) - 1) * eff_limit
+    orders, summary = ledger.list_orders_enriched(limit=eff_limit, offset=offset, status=status)
+    payload: dict[str, Any] = {"orders": orders, "summary": summary}
+    if include_metrics:
+        payload["metrics"] = ledger.get_ops_metrics()
+    return payload
 
 
 @app.delete("/api/orders/{order_id}")
@@ -585,11 +908,21 @@ def api_delete_order(order_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/store/products")
-def api_store_list_products(locale: str = "en", q: str = "") -> dict[str, Any]:
-    """C 端自研独立站商品列表（仅返回 status == 'published' 的商品）。"""
+def api_store_list_products(
+    locale: str = "en",
+    q: str = "",
+    page: int | None = None,
+    page_size: int = 24,
+) -> dict[str, Any]:
+    """C 端自研独立站商品列表（单次批量读取库存投影，消除 N+1 写库）。"""
     published = EcomLedger().list_products(status="published")
     erp = ErpService()
-    items = [_serialize_store_product(p, locale=locale, erp=erp) for p in published]
+    erp.ensure_missing_inventory_batch()
+    inv_map = erp.get_inventory_map([p.product_id for p in published])
+    items = [
+        _serialize_store_product(p, locale=locale, erp=erp, inv=inv_map.get(p.product_id))
+        for p in published
+    ]
     query = q.strip().lower()
     if query:
         items = [
@@ -598,6 +931,12 @@ def api_store_list_products(locale: str = "en", q: str = "") -> dict[str, Any]:
             if query in (it["title"] or "").lower()
             or any(query in t.lower() for t in (it.get("seo_tags") or []))
         ]
+    total = len(items)
+    if page is not None:
+        ps = max(1, min(int(page_size), 100))
+        pg = max(1, int(page))
+        start = (pg - 1) * ps
+        items = items[start : start + ps]
     norm_loc = locale.strip().lower()
     if norm_loc not in SUPPORTED_LOCALES:
         norm_loc = "en"
@@ -605,6 +944,7 @@ def api_store_list_products(locale: str = "en", q: str = "") -> dict[str, Any]:
         "locale": norm_loc,
         "locale_meta": SUPPORTED_LOCALES[norm_loc],
         "locales": SUPPORTED_LOCALES,
+        "total": total,
         "products": items,
     }
 
@@ -639,7 +979,16 @@ def api_store_create_order(req: StoreOrderRequest) -> dict[str, Any]:
         loc = "en"
 
     unit_price = ctx.effective_selling_price_usd
-    total_usd = round(unit_price * qty, 2)
+    subtotal_usd = round(unit_price * qty, 2)
+    discount_usd = 0.0
+    coupon_code = (req.coupon_code or "").strip().upper()
+    if coupon_code:
+        v = validate_coupon(coupon_code, subtotal_usd)
+        if not v.get("valid"):
+            raise HTTPException(status_code=400, detail=str(v.get("reason") or "优惠券无效"))
+        discount_usd = float(v["discount_usd"])
+    total_usd = round(max(0.5, subtotal_usd - discount_usd), 2)
+
     loc_copy = ctx.localized_listings.get(loc) if loc != "en" else None
     product_title = (loc_copy.title if loc_copy else "") or ctx.listing.title or ctx.raw_title
 
@@ -657,7 +1006,21 @@ def api_store_create_order(req: StoreOrderRequest) -> dict[str, Any]:
         shipping_country=(req.shipping_country or "United States").strip() or "United States",
     )
     try:
-        return ErpService().place_order_with_erp(ctx, order)
+        res = ErpService().place_order_with_erp(
+            ctx,
+            order,
+            coupon_code=coupon_code,
+            discount_usd=discount_usd,
+            subtotal_usd=subtotal_usd,
+            campaign_id=req.campaign_id,
+            channel=req.channel or "direct",
+            session_id=req.session_id,
+        )
+        publish_event(
+            "order.created",
+            {"order_id": res["order_id"], "product_id": ctx.product_id, "total_usd": total_usd},
+        )
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -666,9 +1029,17 @@ def api_store_create_order(req: StoreOrderRequest) -> dict[str, Any]:
 # ERP 业财一体与组织中枢接口（含 X-ERP-Role 后端 RBAC 真鉴权）
 # ============================================================
 @app.get("/api/erp/overview")
-def api_erp_overview() -> dict[str, Any]:
-    """返回供应链库存、采购补货单、业财流水 P&L 与 HR 人效提成全量视图。"""
-    return ErpService().get_erp_overview()
+def api_erp_overview(
+    inventory_limit: int | None = None,
+    finance_limit: int = 120,
+    po_limit: int = 200,
+) -> dict[str, Any]:
+    """返回供应链库存、采购补货单、业财流水 P&L 与 HR 人效提成视图（全量 SQL 聚合）。"""
+    return ErpService().get_erp_overview(
+        inventory_limit=inventory_limit,
+        finance_limit=finance_limit,
+        po_limit=po_limit,
+    )
 
 
 @app.post("/api/erp/inventory/{product_id}")
@@ -781,6 +1152,105 @@ def api_erp_delete_employee(emp_id: str) -> dict[str, Any]:
     if not ErpService().delete_employee(emp_id):
         raise HTTPException(status_code=404, detail="未找到该成员")
     return {"deleted": True, "emp_id": emp_id}
+
+
+@app.get("/api/products/{product_id}/suppliers")
+def api_get_product_suppliers(product_id: str) -> dict[str, Any]:
+    """获取指定商品的产业带候选工厂阶梯报价、打样进度与主/备锁定状态。"""
+    _, ctx = _get_product_or_404(product_id)
+    return get_product_supply_chain(product_id, ctx_or_none=ctx)
+
+
+@app.post("/api/products/{product_id}/suppliers/confirm")
+def api_confirm_product_supplier(product_id: str, req: SupplierConfirmRequest) -> dict[str, Any]:
+    """确认并锁定主供应商或备用供应商（锁定主厂将实时反写采购单价与 ERP 库存成本）。"""
+    _get_product_or_404(product_id)
+    try:
+        sc = confirm_product_supplier(product_id, quote_id=req.quote_id, role=req.role)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _, fresh = _get_product_or_404(product_id)
+    return {"supply_chain": sc, "product": _serialize_product(fresh)}
+
+
+@app.post("/api/products/{product_id}/suppliers/{quote_id}/sample")
+def api_update_supplier_sample(
+    product_id: str,
+    quote_id: str,
+    req: SupplierSampleRequest,
+) -> dict[str, Any]:
+    """流转候选供应商的寄样/质检核验状态。"""
+    _get_product_or_404(product_id)
+    try:
+        sc = update_sample_status(
+            product_id,
+            quote_id=quote_id,
+            sample_status=req.sample_status,
+            sample_note=req.sample_note,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _, fresh = _get_product_or_404(product_id)
+    return {"supply_chain": sc, "product": _serialize_product(fresh)}
+
+
+@app.post("/api/products/{product_id}/suppliers/custom")
+def api_add_custom_supplier_quote(product_id: str, req: CustomSupplierQuoteRequest) -> dict[str, Any]:
+    """针对审核商品人工录入新工厂报价，并可选直接设为主供应商。"""
+    _get_product_or_404(product_id)
+    try:
+        sc = add_custom_supplier_quote(
+            product_id,
+            name=req.name,
+            region=req.region,
+            unit_cost_usd=req.unit_cost_usd,
+            moq=req.moq,
+            lead_time_days=req.lead_time_days,
+            certifications=req.certifications,
+            contact_channel=req.contact_channel,
+            set_primary=req.set_primary,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _, fresh = _get_product_or_404(product_id)
+    return {"supply_chain": sc, "product": _serialize_product(fresh)}
+
+
+@app.get("/api/erp/suppliers")
+def api_erp_list_suppliers() -> dict[str, Any]:
+    """查询合作工厂名录、主供 SKU 数量与历史 ERP 采购单实绩汇总。"""
+    return list_suppliers_directory()
+
+
+@app.post("/api/erp/suppliers")
+def api_erp_create_supplier(
+    req: ErpSupplierCreateRequest,
+    x_erp_role: str | None = Header(default="admin", alias="X-ERP-Role"),
+) -> dict[str, Any]:
+    """在 ERP 合作工厂名录中新增一家源头供应商（限管理员或供应链视角）。"""
+    try:
+        assert_role(x_erp_role, {"admin", "supply_chain"}, "新增合作供应商")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    try:
+        created = create_supplier(
+            name=req.name,
+            region=req.region,
+            specialty_category=req.specialty_category,
+            certifications=req.certifications,
+            lead_time_days=req.lead_time_days,
+            moq=req.moq,
+            contact_channel=req.contact_channel,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"supplier": created, **list_suppliers_directory()}
 
 
 @app.post("/api/jobs/pipeline")
@@ -933,19 +1403,281 @@ def api_clear_memory(req: MemoryClearRequest | None = None) -> dict[str, Any]:
     return {"removed": removed, "overview": svc.get_memory_overview()}
 
 
+# ============================================================
+# Phase 2：混合选品、5 渠道增长推流、CRM 漏斗、6 段履约、沙盘时钟与 SSE 流
+# ============================================================
+@app.post("/api/sourcing/fetch-public")
+def api_fetch_public_sourcing(req: HybridFetchRequest | None = Body(default=None)) -> dict[str, Any]:
+    """混合双模选品：优先查缓存与免登公开跨境商品，不足时自动参数化仿真补齐。"""
+    cfg = req or HybridFetchRequest()
+    return fetch_hybrid_sourcing_candidates(
+        niche=cfg.niche,
+        count=cfg.count,
+        allow_live=cfg.allow_live,
+    )
+
+
+@app.post("/api/sourcing/batch-generate")
+def api_batch_generate_products(req: BatchGenerateRequest | None = Body(default=None)) -> dict[str, Any]:
+    """批量生成高保真 SKU 并可选直接上架+铺开多渠道广告。"""
+    cfg = req or BatchGenerateRequest()
+    return batch_generate_products(
+        count=cfg.count,
+        niche=cfg.niche,
+        auto_publish=cfg.auto_publish,
+        auto_campaign=cfg.auto_campaign,
+    )
+
+
+@app.post("/api/sourcing/import-public-dataset")
+def api_import_public_dataset(req: PublicDatasetImportRequest | None = Body(default=None)) -> dict[str, Any]:
+    """将 Kaggle/UCI + DummyJSON + FakeStore + Fellow 清洗公开数据集幂等导入系统。"""
+    cfg = req or PublicDatasetImportRequest()
+    return import_public_crossborder_dataset(
+        product_count=cfg.product_count,
+        days=cfg.days,
+    )
+
+
+@app.get("/api/growth/overview")
+def api_growth_overview(limit: int = 24) -> dict[str, Any]:
+    """查询多渠道广告投放汇总、A/B 创意赛马与计划列表。"""
+    return get_growth_overview(limit=limit)
+
+
+@app.post("/api/growth/campaigns")
+def api_growth_create_campaigns(req: CampaignCreateRequest) -> dict[str, Any]:
+    """为指定商品开启多渠道投放计划。"""
+    try:
+        items = launch_campaigns_for_product(
+            product_id=req.product_id,
+            channels=req.channels,
+            daily_budget_usd=req.daily_budget_usd,
+            target_roas=req.target_roas,
+        )
+        return {"created": len(items), "campaigns": items}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/growth/campaigns/{campaign_id}/toggle")
+def api_growth_toggle_campaign(campaign_id: str, req: CampaignStatusRequest) -> dict[str, Any]:
+    """手动切换广告计划状态。"""
+    try:
+        return update_campaign_status(campaign_id, req.status)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/growth/campaigns/{campaign_id}/budget")
+def api_growth_update_budget(campaign_id: str, req: CampaignBudgetRequest) -> dict[str, Any]:
+    """调整广告计划日预算。"""
+    try:
+        return update_campaign_budget(campaign_id, req.daily_budget_usd)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/growth/apply-rules")
+def api_growth_apply_rules() -> dict[str, Any]:
+    """手动立即触发一次 ROAS 自动放量与熔断规则扫描。"""
+    return apply_roas_guardrails()
+
+
+@app.get("/api/crm/overview")
+def api_crm_overview(limit: int = 20) -> dict[str, Any]:
+    """查询 6 级转化漏斗、客户分层 (CAC/LTV)、弃购召回与优惠券台账。"""
+    return get_crm_overview(limit=limit)
+
+
+@app.post("/api/coupons")
+def api_create_coupon(req: CouponCreateRequest) -> dict[str, Any]:
+    """创建独立站营销折扣券。"""
+    try:
+        return create_coupon(
+            code=req.code,
+            discount_type=req.discount_type,
+            discount_value=req.discount_value,
+            min_order_usd=req.min_order_usd,
+            max_uses=req.max_uses,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/crm/recover-carts")
+def api_recover_carts() -> dict[str, Any]:
+    """触发弃购单优惠券唤醒任务。"""
+    return trigger_abandoned_cart_recovery()
+
+
+@app.post("/api/store/coupons/validate")
+def api_store_validate_coupon(req: CouponValidateRequest) -> dict[str, Any]:
+    """独立站 C 端实时校验折扣券减免金额。"""
+    return validate_coupon(req.code, req.subtotal_usd)
+
+
+@app.post("/api/store/events")
+def api_store_record_event(req: StoreEventRequest) -> dict[str, Any]:
+    """采集独立站真实访客漏斗行为事件。"""
+    try:
+        return record_traffic_event(
+            stage=req.stage,
+            product_id=req.product_id,
+            session_id=req.session_id,
+            campaign_id=req.campaign_id,
+            channel=req.channel,
+            customer_email=req.customer_email,
+            value_usd=req.value_usd,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/fulfillment/shipments")
+def api_list_shipments(status: str | None = None, limit: int = 24, offset: int = 0) -> dict[str, Any]:
+    """分页返回跨境 6 段履约运单与各阶段统计。"""
+    return list_shipments(status=status, limit=limit, offset=offset)
+
+
+@app.post("/api/fulfillment/shipments/{shipment_id}/advance")
+def api_advance_shipment(
+    shipment_id: str,
+    req: ShipmentAdvanceRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """推进运单到下一段履约阶段或模拟异常拦截。"""
+    cfg = req or ShipmentAdvanceRequest()
+    try:
+        res = advance_shipment(
+            shipment_id,
+            target_status=cfg.target_status,
+            trigger_exception=cfg.trigger_exception,
+            exception_reason=cfg.exception_reason,
+        )
+        publish_event("shipment.updated", {"shipment_id": shipment_id, "status": res["status"]})
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/fulfillment/shipments/{shipment_id}/resolve")
+def api_resolve_shipment(
+    shipment_id: str,
+    req: ShipmentResolveRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """人工核验并放行清关异常运单。"""
+    cfg = req or ShipmentResolveRequest()
+    try:
+        return resolve_shipment_exception(shipment_id, memo=cfg.memo)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/fulfillment/orders/{order_id}/refund")
+def api_rma_refund_order(order_id: str, req: RmaRefundRequest | None = Body(default=None)) -> dict[str, Any]:
+    """执行 RMA 售后退货退款（自动可选回库并向财务流水精确冲账）。"""
+    cfg = req or RmaRefundRequest()
+    try:
+        return process_rma_refund(order_id, reason=cfg.reason, restock=cfg.restock)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/store/track")
+def api_store_track(q: str = "") -> dict[str, Any]:
+    """C 端独立站买家自助物流追踪查询接口。"""
+    res = track_order_or_shipment(q)
+    if not res:
+        raise HTTPException(status_code=404, detail="未查询到匹配该订单号或运单号的物流信息")
+    return res
+
+
+@app.get("/api/sim/clock")
+def api_get_sim_clock() -> dict[str, Any]:
+    """查询经营沙盘时钟状态。"""
+    return get_clock_state()
+
+
+@app.post("/api/sim/clock")
+def api_set_sim_clock(req: SimClockUpdateRequest) -> dict[str, Any]:
+    """切换经营沙盘运行模式（paused / realtime / fast）。"""
+    return set_clock_state(mode=req.mode, speed_multiplier=req.speed_multiplier)
+
+
+@app.post("/api/sim/tick")
+def api_trigger_sim_tick() -> dict[str, Any]:
+    """手动立即推进 1 个模拟经营小时。"""
+    return run_single_tick(intensity=1.5)
+
+
+@app.post("/api/sim/advance-days")
+def api_advance_sim_days(req: SimAdvanceDaysRequest | None = Body(default=None)) -> dict[str, Any]:
+    """一键高速推演完整多日经营生命周期（默认 30 天含弃购唤醒、自然退货与 L2 反哺）。"""
+    cfg = req or SimAdvanceDaysRequest()
+    return run_simulation_days(days=cfg.days, ensure_campaigns=cfg.ensure_campaigns)
+
+
+@app.post("/api/sim/feedback-memory")
+def api_sim_feedback_memory() -> dict[str, Any]:
+    """将广告 ROAS 与退货率表现手动反哺至 L2 AI 选品记忆。"""
+    return feedback_performance_to_memory()
+
+
+@app.post("/api/sim/stress-test")
+def api_sim_stress_test(req: SimStressRequest | None = Body(default=None)) -> dict[str, Any]:
+    """内置 100× 压测台入口：一键运行 8 段全链路百级/千级压测并返回实测吞吐报告。"""
+    cfg = req or SimStressRequest()
+    return run_full_chain_stress(sku_count=cfg.sku_count, persist_to_live=cfg.persist_to_live)
+
+
+@app.get("/api/events/stream")
+async def api_events_stream() -> StreamingResponse:
+    """SSE 实时增量事件流，取代前端高频全量轮询。"""
+    sub = subscribe_events()
+
+    async def _gen():
+        _, q = sub
+        try:
+            yield f"event: ready\ndata: {json.dumps({'status': 'connected'})}\n\n"
+            while True:
+                try:
+                    evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"event: {evt['type']}\ndata: {json.dumps(evt['data'], ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            unsubscribe_events(sub)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/")
-def index() -> FileResponse:
-    """返回运营工作台单页应用入口。"""
-    return FileResponse(static_dir / "index.html")
+def index() -> HTMLResponse:
+    """返回运营工作台单页应用入口（注入静态资源指纹并禁止浏览器强缓存）。"""
+    return _render_versioned_html("index.html")
 
 
 @app.get("/store")
-def store_index() -> FileResponse:
-    """返回 C 端自研独立站单页应用入口。"""
-    return FileResponse(static_dir / "store.html")
+def store_index() -> HTMLResponse:
+    """返回 C 端自研独立站单页应用入口（注入静态资源指纹并禁止强缓存）。"""
+    return _render_versioned_html("store.html")
 
 
 @app.get("/store/products/{product_id}")
-def store_product_page(product_id: str) -> FileResponse:
+def store_product_page(product_id: str) -> HTMLResponse:
     """返回 C 端自研独立站商品详情页（前端根据路径拉取对应商品）。"""
-    return FileResponse(static_dir / "store.html")
+    return _render_versioned_html("store.html")

@@ -350,7 +350,7 @@ def test_full_autopilot_rework_and_contracts() -> None:
             assert "模拟生图网关超时" in prod_recovered["human_error_message"]
             assert prod_recovered["rework_history"][-1]["status"] == "failed"
 
-            # 清除合规拦截（如有）并上架 -> 已上架后调 rework 必须 400
+            # 清除合规拦截（如有）并确认主供应商后上架 -> 已上架后调 rework 必须 400
             client.post(
                 f"/api/products/{pid}/review",
                 json={
@@ -358,6 +358,11 @@ def test_full_autopilot_rework_and_contracts() -> None:
                     "bullet_points": ["Silent mist output for peaceful sleep", "Handcrafted matte ceramic body"],
                 },
             )
+            sup_quotes = client.get(f"/api/products/{pid}/suppliers").json()["quotes"]
+            assert client.post(
+                f"/api/products/{pid}/suppliers/confirm",
+                json={"quote_id": sup_quotes[0]["quote_id"], "role": "primary"},
+            ).status_code == 200
             r_pub = client.post(
                 f"/api/products/{pid}/publish",
                 json={"publish_immediately": True, "channel": "self_hosted"},
@@ -372,7 +377,7 @@ def test_full_autopilot_rework_and_contracts() -> None:
             # 8. 前端静态契约与单一入口防回潮
             html = client.get("/").text
             css = client.get("/static/style.css").text
-            js = client.get("/static/app.js").text
+            js = "\n".join(client.get(f"/static/js/{m}.js").text for m in ("core", "overview", "sourcing", "growth", "fulfillment", "erp", "system"))
             combined = f"{html}\n{css}\n{js}"
             for marker in [
                 "autopilotStage",

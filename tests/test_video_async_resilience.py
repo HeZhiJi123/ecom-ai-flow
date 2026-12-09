@@ -379,7 +379,10 @@ def test_atomic_rework_pending_recovery_legacy_and_ui_contracts() -> None:
                 [
                     client.get("/").text,
                     client.get("/static/style.css").text,
-                    client.get("/static/app.js").text,
+                    *[
+                        client.get(f"/static/js/{m}.js").text
+                        for m in ("core", "overview", "sourcing", "growth", "fulfillment", "erp", "system")
+                    ],
                 ]
             )
             for marker in [

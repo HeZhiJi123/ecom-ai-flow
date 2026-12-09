@@ -330,7 +330,11 @@ def test_dag_pipeline_and_api_i2v_end_to_end() -> None:
             assert Path(dag_calls[-1]["source_image_path"]).resolve() == Path(img_assets[1]["local_path"]).resolve()
 
             # 前端静态契约与单一入口守卫
-            combined = f"{client.get('/').text}\n{client.get('/static/style.css').text}\n{client.get('/static/app.js').text}"
+            js_bundle = "\n".join(
+                client.get(f"/static/js/{m}.js").text
+                for m in ("core", "overview", "sourcing", "growth", "fulfillment", "erp", "system")
+            )
+            combined = f"{client.get('/').text}\n{client.get('/static/style.css').text}\n{js_bundle}"
             for marker in ("animateFromImage", "selectVideoSourceAsset", "vframe-bar", "vframe-chip", "跟随首帧"):
                 assert marker in combined, f"Missing marker {marker}"
             assert combined.count("loadAll(true)") == 1

@@ -2,12 +2,16 @@
 
 import os
 from pathlib import Path
+import threading
 from pydantic import BaseModel
 
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 _PLACEHOLDER_MARKERS = ("your_", "shpat_xxx", "placeholder", "change_me")
 # 仅驻留内存的线下演示降级开关（绝不写回 .env）
 _RUNTIME_OFFLINE_DEMO = False
+_DOTENV_LOCK = threading.Lock()
+_DOTENV_CACHE_KEY: tuple[int, int] | None = None
+_DOTENV_CACHE_VAL: dict[str, str] = {}
 
 
 def set_offline_demo_mode(enabled: bool) -> bool:
@@ -23,17 +27,29 @@ def is_offline_demo_mode() -> bool:
 
 
 def _read_dotenv_dict() -> dict[str, str]:
-    """实时解析项目根目录 .env 文件内容。"""
+    """按文件 mtime/size 缓存解析项目根目录 .env 文件内容（修改即热生效，零多余磁盘 IO）。"""
+    global _DOTENV_CACHE_KEY, _DOTENV_CACHE_VAL
     if not _ENV_PATH.exists():
         return {}
-    result: dict[str, str] = {}
-    for line in _ENV_PATH.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        result[key.strip()] = val.strip().strip('"').strip("'")
-    return result
+    try:
+        st = _ENV_PATH.stat()
+        key = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        key = None
+
+    with _DOTENV_LOCK:
+        if key is not None and _DOTENV_CACHE_KEY == key:
+            return dict(_DOTENV_CACHE_VAL)
+        result: dict[str, str] = {}
+        for line in _ENV_PATH.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key_name, _, val = line.partition("=")
+            result[key_name.strip()] = val.strip().strip('"').strip("'")
+        _DOTENV_CACHE_KEY = key
+        _DOTENV_CACHE_VAL = dict(result)
+        return dict(result)
 
 
 def _get_val(key: str, default: str, dotenv_map: dict[str, str]) -> str:

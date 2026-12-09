@@ -1,13 +1,15 @@
 """双层轻量记忆与工作流上下文交接服务（L1 交接包 + L2 SQLite 店群记忆）。"""
 
+from __future__ import annotations
+
 from datetime import datetime
 from pathlib import Path
 import sqlite3
 from typing import Any, Literal
 import uuid
 
-from ecom_core.config import get_settings
 from ecom_core.cost_tracker import EcomLedger
+from ecom_core.db import db_transaction, ensure_schema, get_conn, resolve_db_path
 from ecom_core.model_gateway import call_llm_json
 from ecom_core.models import ProductContext, StageHandoffNote, VisualBrief
 
@@ -75,38 +77,11 @@ def format_visual_brief_text(brief: VisualBrief) -> str:
 
 
 class StoreMemoryService:
-    """L2 跨工作流轻量店群记忆服务（SQLite 单表 + 0 费用实时去重 + ≤250 tokens 注入）。"""
+    """L2 跨工作流轻量店群记忆服务（统一持久连接池 + 0 费用实时去重 + <=250 tokens 注入）。"""
 
     def __init__(self, db_path: str | None = None) -> None:
-        settings = get_settings()
-        self.db_path = Path(db_path or settings.ecom_db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # 保证共享库及 products / orders 基础表已初始化
-        EcomLedger(str(self.db_path))
-        self._init_table()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
-
-    def _init_table(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS store_memories (
-                    rule_id TEXT PRIMARY KEY,
-                    rule_type TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    source TEXT NOT NULL DEFAULT 'manual',
-                    pinned INTEGER NOT NULL DEFAULT 0,
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
+        self.db_path: Path = resolve_db_path(db_path)
+        ensure_schema(self.db_path)
 
     @staticmethod
     def _norm_text(text: str) -> str:
@@ -118,8 +93,7 @@ class StoreMemoryService:
         if enabled_only:
             sql += " WHERE enabled = 1"
         sql += " ORDER BY pinned DESC, updated_at DESC, rowid DESC"
-        with self._connect() as conn:
-            rows = conn.execute(sql).fetchall()
+        rows = get_conn(self.db_path).execute(sql).fetchall()
         return [
             {
                 "rule_id": str(r["rule_id"]),
@@ -141,9 +115,8 @@ class StoreMemoryService:
         overflow = len(rows) - MAX_STORE_RULES
         if overflow <= 0:
             return
-        to_delete = [r["rule_id"] for r in rows[:overflow]]
-        for rid in to_delete:
-            conn.execute("DELETE FROM store_memories WHERE rule_id = ?", (rid,))
+        to_delete = [(r["rule_id"],) for r in rows[:overflow]]
+        conn.executemany("DELETE FROM store_memories WHERE rule_id = ?", to_delete)
 
     def add_rule(
         self,
@@ -163,7 +136,7 @@ class StoreMemoryService:
         now = datetime.now().isoformat(timespec="seconds")
         norm_new = self._norm_text(cleaned)
 
-        with self._connect() as conn:
+        with db_transaction(self.db_path) as conn:
             existing = conn.execute("SELECT * FROM store_memories").fetchall()
             for r in existing:
                 if self._norm_text(str(r["content"])) == norm_new and str(r["rule_type"]) == rtype:
@@ -211,7 +184,7 @@ class StoreMemoryService:
     def toggle_pin(self, rule_id: str, pinned: bool) -> dict[str, Any] | None:
         """切换规则置顶状态。"""
         now = datetime.now().isoformat(timespec="seconds")
-        with self._connect() as conn:
+        with db_transaction(self.db_path) as conn:
             cur = conn.execute(
                 "UPDATE store_memories SET pinned = ?, updated_at = ? WHERE rule_id = ?",
                 (1 if pinned else 0, now, rule_id),
@@ -232,13 +205,13 @@ class StoreMemoryService:
 
     def delete_rule(self, rule_id: str) -> bool:
         """删除单条店群规则。"""
-        with self._connect() as conn:
+        with db_transaction(self.db_path) as conn:
             cur = conn.execute("DELETE FROM store_memories WHERE rule_id = ?", (rule_id,))
             return cur.rowcount > 0
 
     def clear_rules(self, include_pinned: bool = False) -> int:
         """清空 AI 提炼或全部记忆规则。"""
-        with self._connect() as conn:
+        with db_transaction(self.db_path) as conn:
             if include_pinned:
                 cur = conn.execute("DELETE FROM store_memories")
             else:
@@ -247,16 +220,15 @@ class StoreMemoryService:
 
     def get_dedup_titles(self, limit: int = MAX_DEDUP_TITLES) -> list[str]:
         """零 LLM 成本实时获取近期非淘汰商品标题清单，用于选品防撞款。"""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT raw_title FROM products
-                WHERE status != 'rejected' AND trim(coalesce(raw_title, '')) != ''
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (max(1, int(limit)),),
-            ).fetchall()
+        rows = get_conn(self.db_path).execute(
+            """
+            SELECT raw_title FROM products
+            WHERE status != 'rejected' AND trim(coalesce(raw_title, '')) != ''
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
         seen: list[str] = []
         for r in rows:
             t = str(r["raw_title"]).strip()
@@ -268,13 +240,16 @@ class StoreMemoryService:
         """返回系统页展示所需的店群记忆与样本统计快照。"""
         rules = self.list_rules(enabled_only=False)
         dedup_titles = self.get_dedup_titles()
-        with self._connect() as conn:
-            pub_cnt = int(
-                conn.execute("SELECT count(*) FROM products WHERE status = 'published'").fetchone()[0]
-            )
-            rej_cnt = int(
-                conn.execute("SELECT count(*) FROM products WHERE status = 'rejected'").fetchone()[0]
-            )
+        row = get_conn(self.db_path).execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS pub_cnt,
+                COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS rej_cnt
+            FROM products
+            """
+        ).fetchone()
+        pub_cnt = int(row["pub_cnt"]) if row else 0
+        rej_cnt = int(row["rej_cnt"]) if row else 0
         return {
             "rules": rules,
             "rule_count": len(rules),
@@ -333,7 +308,6 @@ class StoreMemoryService:
             "再试一次",
             "重生成",
         )
-        # 若纯属具体某张素材损坏或 I2V 没对齐的诉求，不作为店群偏好污染长期规则
         has_reusable_cue = any(
             k in low
             for k in (
@@ -372,11 +346,12 @@ class StoreMemoryService:
         return self.add_rule(content=rule_txt, rule_type=rtype, source="ai_distilled", pinned=False)
 
     def distill_from_history(self) -> dict[str, Any]:
-        """一键扫描近期已上架商品与历史返工记录，提炼 1~3 条店铺共用规则。"""
-        products = EcomLedger(str(self.db_path)).list_products()
-        published = [p for p in products if p.status == "published"][:8]
-        reworked = [p for p in products if p.rework_history][:8]
-        rejected = [p for p in products if p.status == "rejected"][:6]
+        """扫描近期已上架商品与历史返工记录（按页限流读取），提炼 1~3 条店铺共用规则。"""
+        ledger = EcomLedger(str(self.db_path))
+        recent_products = ledger.list_products(limit=24)
+        published = [p for p in recent_products if p.status == "published"][:8]
+        reworked = [p for p in recent_products if p.rework_history][:8]
+        rejected = [p for p in recent_products if p.status == "rejected"][:6]
 
         pub_brief = "\n".join(
             f"- {p.raw_title}（评分 {p.sourcing.score}，毛利 {p.sourcing.estimated_margin_pct}%）"
