@@ -88,6 +88,7 @@ def test_public_dataset_snapshot_and_idempotent_import() -> None:
                 assert len(active_stages) >= 4, f"Expected multi-stage shipments, got {counts}"
                 assert counts.get("delivered", 0) > 0
 
+                summaries = {}
                 for win in (7, 14, 30):
                     t0 = time.perf_counter()
                     r = client.get(f"/api/analytics/overview?days={win}")
@@ -98,10 +99,20 @@ def test_public_dataset_snapshot_and_idempotent_import() -> None:
                     assert body["days"] == win
                     assert len(body["series"]) == win
                     assert body["active_days"] >= win - 1
+                    s = body["summary"]
+                    assert isinstance(s["net_margin_pct"], (int, float))
+                    assert isinstance(s["period_roas"], (int, float)) and s["period_roas"] >= 0
+                    assert isinstance(s["active_sku_count"], int) and s["active_sku_count"] >= 0
+                    assert isinstance(s["units_sold"], int) and s["units_sold"] >= 0
+                    summaries[win] = s
                     cat_shares = [x["share_pct"] for x in body["breakdown"]["by_category"]]
                     ch_shares = [x["share_pct"] for x in body["breakdown"]["by_channel"]]
                     assert abs(sum(cat_shares) - 100.0) <= 0.2
                     assert abs(sum(ch_shares) - 100.0) <= 0.2
+                assert summaries[30]["active_sku_count"] > 0 and summaries[30]["units_sold"] > 0
+                assert summaries[7]["gmv_usd"] < summaries[14]["gmv_usd"] < summaries[30]["gmv_usd"]
+                assert summaries[7]["orders_count"] < summaries[14]["orders_count"] < summaries[30]["orders_count"]
+                assert summaries[7]["units_sold"] < summaries[14]["units_sold"] < summaries[30]["units_sold"]
         finally:
             close_db_connections(db_path)
             reset_schema_cache(db_path)

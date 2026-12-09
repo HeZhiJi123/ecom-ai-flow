@@ -26,6 +26,7 @@ from scripts.verify_live_browsers import (  # noqa: E402
     _find_free_port,
     _wait_http_ok,
     discover_installed_browsers,
+    verify_overview_period_switching,
 )
 
 PY_EXE = sys.executable
@@ -201,13 +202,8 @@ def _run_browser_suite(browser_name: str, browser_exe: str, port: int) -> None:
             r_p, g_p, b_p = geo["primaryBtnRgb"]
             assert b_p > g_p and b_p > r_p, f"{browser_name}: primary accent should be cobalt blue, got {geo['primaryBtnRgb']}"
 
-            # 2.2 双图与周期切换交互验证
-            cdp.click_by_text("#overviewDaysTabs .seg-tab", "7 天")
-            cdp.wait_until(
-                "(document.getElementById('overviewTrendCard')?.innerText || '').includes('近 7 天')",
-                timeout=6.0,
-                err_msg=f"{browser_name}: 7-day switch failed",
-            )
+            # 2.2 双图与 7/14/30 天周期全面联动交互验证
+            verify_overview_period_switching(cdp, browser_name, 1440, 900)
             cdp.click_by_text("#overviewTrendCard .seg-mini-btn", "订单")
             cdp.wait_until(
                 "(document.getElementById('overviewTrendCard')?.innerText || '').includes('成交订单趋势')",
@@ -223,12 +219,6 @@ def _run_browser_suite(browser_name: str, browser_exe: str, port: int) -> None:
                 err_msg=f"{browser_name}: breakdown dimension switch failed",
             )
             cdp.click_by_text("#overviewBreakdownCard .seg-mini-btn", "品类")
-            cdp.click_by_text("#overviewDaysTabs .seg-tab", "30 天")
-            cdp.wait_until(
-                "(document.getElementById('overviewTrendCard')?.innerText || '').includes('近 30 天')",
-                timeout=6.0,
-                err_msg=f"{browser_name}: 30-day restore failed",
-            )
 
             # 主题切换按钮实测
             cdp.click_selector("#themeToggleBtn")

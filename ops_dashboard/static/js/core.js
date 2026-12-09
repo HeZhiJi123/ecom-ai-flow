@@ -17,6 +17,8 @@ let erpData = null;
 let erpSuppliersData = null;
 let metricsData = {};
 let overviewAnalytics = null;
+let overviewAnalyticsReqSeq = 0;
+let kpiAnimEpoch = 0;
 let overviewDays = [7, 14, 30].includes(Number(localStorage.getItem('ecom_overview_days')))
   ? Number(localStorage.getItem('ecom_overview_days'))
   : 30;
@@ -548,12 +550,22 @@ async function fetchProductsSummaryPage(page = 1, filter = 'all', q = '') {
   return res;
 }
 
+async function fetchOverviewAnalytics(days = overviewDays) {
+  const targetDays = [7, 14, 30].includes(Number(days)) ? Number(days) : 30;
+  const reqSeq = ++overviewAnalyticsReqSeq;
+  const data = await apiFetch(`/api/analytics/overview?days=${targetDays}`);
+  if (reqSeq === overviewAnalyticsReqSeq) {
+    overviewAnalytics = data;
+  }
+  return data;
+}
+
 async function fetchCurrentPageData(page = currentPage) {
   const tasks = [];
   if (page === 'overview') {
     tasks.push(
       fetchProductsSummaryPage(productsPage, 'all', searchQuery),
-      apiFetch(`/api/analytics/overview?days=${overviewDays}`).then(d => { overviewAnalytics = d; })
+      fetchOverviewAnalytics(overviewDays)
     );
   } else if (page === 'review') {
     tasks.push(fetchProductsSummaryPage(productsPage, activeFilter, searchQuery).then(async () => {
@@ -695,7 +707,12 @@ async function runSimAdvanceDays(days = 30) {
   }
 }
 
+function cancelKpiNumberAnimations() {
+  kpiAnimEpoch += 1;
+}
+
 function animateKpiNumbers() {
+  const myEpoch = ++kpiAnimEpoch;
   const els = document.querySelectorAll('.kpi-value[data-anim]');
   els.forEach(el => {
     const target = Number(el.dataset.target || 0);
@@ -705,6 +722,7 @@ function animateKpiNumbers() {
     const start = performance.now();
     const dur = 360;
     function step(now) {
+      if (myEpoch !== kpiAnimEpoch || !el.isConnected) return;
       const p = Math.min(1, (now - start) / dur);
       const eased = 1 - Math.pow(1 - p, 3);
       el.textContent = `${prefix}${(target * eased).toFixed(decimals)}${suffix}`;
@@ -761,6 +779,7 @@ async function goPage(page, opts = {}) {
   if (opts.productId) selectedProductId = opts.productId;
   if (opts.tab && currentPage === 'fulfillment') fulfillmentTab = opts.tab;
   if (opts.tab && currentPage === 'growth') growthTab = opts.tab;
+  if (opts.skipFetch) return;
 
   await fetchCurrentPageData(currentPage);
   renderActivePage(true);
@@ -960,7 +979,9 @@ window.addEventListener('DOMContentLoaded', () => {
   if (typeof renderDiscoverList === 'function') renderDiscoverList();
   if (typeof setCreateMode === 'function') setCreateMode('autopilot');
   connectEventStream();
-  goPage(VALID_PAGES.includes(targetPage) ? targetPage : 'overview', targetPid ? { productId: targetPid } : {}).then(() => {
-    loadAll(false, true);
+  goPage(VALID_PAGES.includes(targetPage) ? targetPage : 'overview', {
+    ...(targetPid ? { productId: targetPid } : {}),
+    skipFetch: true,
   });
+  loadAll(false, true);
 });

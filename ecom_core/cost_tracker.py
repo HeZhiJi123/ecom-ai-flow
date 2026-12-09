@@ -694,6 +694,19 @@ class EcomLedger:
         total_orders = sum(int(x["orders_count"]) for x in series)
         total_net_profit = round(sum(x["net_profit_usd"] for x in series), 2)
         total_ad_spend = round(sum(x["ad_spend_usd"] for x in series), 2)
+        sku_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT product_id) AS active_sku_count,
+                   COALESCE(SUM(quantity), 0) AS units_sold
+            FROM orders
+            WHERE status = 'paid' AND substr(created_at, 1, 10) >= ?
+            """,
+            (start_iso,),
+        ).fetchone()
+        active_sku_count = int(sku_row["active_sku_count"] or 0) if sku_row else 0
+        units_sold = int(sku_row["units_sold"] or 0) if sku_row else 0
+        net_margin_pct = round((total_net_profit / total_gmv) * 100.0, 1) if total_gmv > 0 else 0.0
+        period_roas = round(total_gmv / total_ad_spend, 1) if total_ad_spend > 0 else 0.0
 
         # 按商品品类与投放渠道拆解收入构成（1/3 图卡使用）
         cat_rows = conn.execute(
@@ -770,6 +783,10 @@ class EcomLedger:
                 "gmv_delta_pct": _delta_pct("gmv_usd"),
                 "orders_delta_pct": _delta_pct("orders_count"),
                 "net_profit_delta_pct": _delta_pct("net_profit_usd"),
+                "net_margin_pct": net_margin_pct,
+                "period_roas": period_roas,
+                "active_sku_count": active_sku_count,
+                "units_sold": units_sold,
             },
             "series": series,
             "breakdown": {

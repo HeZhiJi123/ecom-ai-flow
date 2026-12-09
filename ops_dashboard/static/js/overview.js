@@ -30,6 +30,7 @@ function _buildOverviewHeaderHtml() {
 function _buildTrendChartHtml(analytics) {
   const aSum = analytics?.summary || {};
   const series = Array.isArray(analytics?.series) ? analytics.series : [];
+  const dispDays = Number(analytics?.days || overviewDays);
   const metricMeta = {
     gmv: { label: '营收 GMV 趋势', sumVal: formatMoney(aSum.gmv_usd || 0, 2), delta: aSum.gmv_delta_pct, isMoney: true },
     orders: { label: '成交订单趋势', sumVal: `${Number(aSum.orders_count || 0)} 单`, delta: aSum.orders_delta_pct, isMoney: false },
@@ -89,10 +90,15 @@ function _buildTrendChartHtml(analytics) {
   }
 
   const xTickStep = pts.length <= 8 ? 1 : (pts.length <= 15 ? 3 : 5);
+  const lastX = pts.length ? pts[pts.length - 1].x : 0;
   const xLabelsSvg = pts.map((p, idx) => {
-    if (idx !== 0 && idx !== pts.length - 1 && idx % xTickStep !== 0) return '';
+    const isEdge = idx === 0 || idx === pts.length - 1;
+    if (!isEdge) {
+      if (idx % xTickStep !== 0) return '';
+      if (lastX - p.x < 54) return '';
+    }
     const anchor = idx === 0 ? 'start' : (idx === pts.length - 1 ? 'end' : 'middle');
-    return `<text x="${p.x.toFixed(1)}" y="${h - 6}" text-anchor="${anchor}" fill="var(--text-muted)" font-size="10.5" class="svg-mono">${escapeHtml(p.label)}</text>`;
+    return `<text x="${p.x.toFixed(1)}" y="${h - 6}" text-anchor="${anchor}" fill="var(--text-muted)" font-size="10.5" class="svg-mono x-axis-tick">${escapeHtml(p.label)}</text>`;
   }).join('');
 
   const dotsSvg = pts.map((p, idx) => {
@@ -111,13 +117,13 @@ function _buildTrendChartHtml(analytics) {
 
   const footRight = activeDays <= 1
     ? `<button type="button" class="link-btn" onclick="importPublicDatasetDemo()">载入 30 天公开交叉数据集 →</button>`
-    : `<span class="tabular">有效交易日 ${activeDays} / ${overviewDays} 天 · 广告投放 ${formatMoney(aSum.ad_spend_usd || 0, 2)}</span>`;
+    : `<span class="tabular">有效交易日 ${activeDays} / ${dispDays} 天 · 广告投放 ${formatMoney(aSum.ad_spend_usd || 0, 2)}</span>`;
 
   return `
-    <div id="overviewTrendCard" class="card chart-card">
+    <div id="overviewTrendCard" class="card chart-card" data-days="${dispDays}">
       <div class="chart-head">
         <div>
-          <h2 class="chart-title">${cfg.label}（近 ${overviewDays} 天）</h2>
+          <h2 class="chart-title">${cfg.label}（近 ${dispDays} 天）</h2>
           <div class="chart-kpi-line">
             <span class="chart-kpi-val tabular">${cfg.sumVal}</span>
             ${formatDeltaBadge(cfg.delta)}
@@ -156,6 +162,7 @@ function _buildTrendChartHtml(analytics) {
 
 function _buildBreakdownCardHtml(analytics) {
   const bd = analytics?.breakdown || {};
+  const dispDays = Number(analytics?.days || overviewDays);
   const list = overviewBreakdownDim === 'channel' ? (bd.by_channel || []) : (bd.by_category || []);
   const totalRev = Number(bd.total_revenue_usd || 0);
   const ds = analytics?.dataset_summary || {};
@@ -195,7 +202,7 @@ function _buildBreakdownCardHtml(analytics) {
     <div id="overviewBreakdownCard" class="card chart-card">
       <div class="chart-head">
         <div>
-          <h2 class="chart-title">收入构成</h2>
+          <h2 class="chart-title">收入构成（近 ${dispDays} 天）</h2>
           <div class="chart-kpi-line">
             <span class="chart-kpi-val tabular">${formatMoney(totalRev, 2)}</span>
           </div>
@@ -245,9 +252,11 @@ function hideTrendTooltip() {
 }
 
 function renderOverviewPage(animate = false) {
+  if (typeof cancelKpiNumberAnimations === 'function') cancelKpiNumberAnimations();
   const m = metricsData || {};
   const a = overviewAnalytics || {};
   const aSum = a.summary || {};
+  const dispDays = Number(a.days || overviewDays);
   const revFactor = currency === 'CNY' ? USD_TO_CNY : 1;
   const prefix = currency === 'CNY' ? '¥' : '$';
 
@@ -256,34 +265,40 @@ function renderOverviewPage(animate = false) {
     headerCtrl.innerHTML = _buildOverviewHeaderHtml();
   }
 
+  const periodNetMargin = Number(aSum.net_margin_pct ?? (aSum.gmv_usd > 0 ? ((aSum.net_profit_usd || 0) / aSum.gmv_usd) * 100 : 0));
+  const periodRoas = Number(aSum.period_roas ?? (aSum.ad_spend_usd > 0 ? (aSum.gmv_usd || 0) / aSum.ad_spend_usd : 0));
+  const profitSub = periodRoas > 0
+    ? `净利率 ${periodNetMargin.toFixed(1)}% · ROAS ${periodRoas.toFixed(1)}×`
+    : `净利率 ${periodNetMargin.toFixed(1)}%`;
+
   const kpiCards = [
     {
-      label: '独立站累计营收',
-      val: formatMoney(m.total_revenue_usd || 0, 2),
-      target: Number(m.total_revenue_usd || 0) * revFactor,
+      label: `独立站营收（${dispDays} 天）`,
+      val: formatMoney(aSum.gmv_usd || 0, 2),
+      target: Number(aSum.gmv_usd || 0) * revFactor,
       prefix,
       decimals: 2,
       deltaPct: aSum.gmv_delta_pct,
-      sub: `近 ${overviewDays} 天 ${formatMoney(aSum.gmv_usd || 0, 0)}`,
+      sub: `累计总营收 ${formatMoney(m.total_revenue_usd || 0, 0)}`,
     },
     {
-      label: '累计成交订单',
-      val: `${m.orders_count || 0} 单`,
-      target: Number(m.orders_count || 0),
+      label: `成交订单（${dispDays} 天）`,
+      val: `${aSum.orders_count ?? 0} 单`,
+      target: Number(aSum.orders_count ?? 0),
       prefix: '',
       suffix: ' 单',
       decimals: 0,
       deltaPct: aSum.orders_delta_pct,
-      sub: `近 ${overviewDays} 天 ${aSum.orders_count ?? 0} 单`,
+      sub: `累计总订单 ${m.orders_count ?? 0} 单`,
     },
     {
-      label: `经营净利（${overviewDays} 天）`,
+      label: `经营净利（${dispDays} 天）`,
       val: formatMoney(aSum.net_profit_usd || 0, 2),
       target: Number(aSum.net_profit_usd || 0) * revFactor,
       prefix,
       decimals: 2,
       deltaPct: aSum.net_profit_delta_pct,
-      sub: `投入回报 ${Number(m.roi_multiple || 0).toFixed(1)}×`,
+      sub: profitSub,
     },
     {
       label: '已在售独立站 SKU',
@@ -291,7 +306,7 @@ function renderOverviewPage(animate = false) {
       target: Number(m.published_count ?? 0),
       prefix: '',
       decimals: 0,
-      sub: `总档 ${m.total_products ?? productsTotal ?? 0} · 采纳 ${m.asset_adoption_rate_pct ?? 0}%`,
+      sub: `近 ${dispDays} 天动销 ${aSum.active_sku_count ?? 0} 款 · ${aSum.units_sold ?? 0} 件`,
     },
   ];
 
@@ -317,7 +332,7 @@ function renderOverviewPage(animate = false) {
       { idx: 5, title: '投流推流', meta: '5 渠道赛马', page: 'growth' },
       { idx: 6, title: '获客成交', meta: `${m.orders_count ?? 0} 单`, page: 'growth' },
       { idx: 7, title: '跨境履约', meta: '6 段直邮', page: 'fulfillment' },
-      { idx: 8, title: '业财反哺', meta: `回报 ${Number(m.roi_multiple || 0).toFixed(1)}×`, page: 'erp' },
+      { idx: 8, title: '业财反哺', meta: periodRoas > 0 ? `ROAS ${periodRoas.toFixed(1)}×` : `净利率 ${periodNetMargin.toFixed(1)}%`, page: 'erp' },
     ];
     chainStrip.innerHTML = `
       <div class="card-head">
@@ -412,10 +427,15 @@ function renderOverviewPage(animate = false) {
 }
 
 async function setOverviewDays(days) {
-  overviewDays = [7, 14, 30].includes(Number(days)) ? Number(days) : 30;
+  const nextDays = [7, 14, 30].includes(Number(days)) ? Number(days) : 30;
+  overviewDays = nextDays;
   try { localStorage.setItem('ecom_overview_days', String(overviewDays)); } catch (_) {}
-  overviewAnalytics = await apiFetch(`/api/analytics/overview?days=${overviewDays}`);
-  renderOverviewPage(false);
+  const headerCtrl = document.getElementById('overviewHeaderControls');
+  if (headerCtrl) headerCtrl.innerHTML = _buildOverviewHeaderHtml();
+  await fetchOverviewAnalytics(nextDays);
+  if (overviewDays === nextDays && currentPage === 'overview') {
+    renderOverviewPage(false);
+  }
 }
 
 function setOverviewTrendMetric(metric) {

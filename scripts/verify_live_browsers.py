@@ -258,6 +258,72 @@ def _assert_layout_clean(cdp: CdpSession, browser_name: str, vw: int, vh: int, p
         assert em not in metrics["text"], f"{browser_name} {page_name}: 泄漏禁用系统 Emoji '{em}'"
 
 
+def verify_overview_period_switching(
+    cdp: CdpSession,
+    browser_name: str,
+    vw: int = 1440,
+    vh: int = 900,
+    out_dir: Path | None = None,
+) -> list[Path]:
+    """跨 7 / 14 / 30 天切换并校验概览 4 张 KPI 卡、ROAS、收入构成周期标题及 X 轴刻度零重叠。"""
+    shots: list[Path] = []
+    snaps: dict[int, list[dict[str, str]]] = {}
+
+    for days in (14, 7, 30):
+        cdp.click_by_text("#overviewDaysTabs .seg-tab", f"{days} 天")
+        cdp.wait_until(
+            f"document.getElementById('overviewTrendCard')?.dataset.days === '{days}' "
+            f"&& document.querySelectorAll('#overviewTrendCard .trend-pt-group').length === {days} "
+            f"&& (document.querySelector('#kpiStrip .kpi-cell .kpi-label')?.innerText || '').includes('{days} 天') "
+            f"&& (document.getElementById('overviewBreakdownCard')?.innerText || '').includes('近 {days} 天') "
+            f"&& (document.querySelector('#kpiStrip .kpi-cell .kpi-value')?.innerText || '') === (document.querySelector('#overviewTrendCard .chart-kpi-val')?.innerText || '')",
+            timeout=6.0,
+            err_msg=f"{browser_name} {vw}x{vh}: 切换 {days} 天后概览指标、曲线点数与图卡未一致联动",
+        )
+        chk = cdp.eval_js(
+            """
+            const cells = Array.from(document.querySelectorAll('#kpiStrip .kpi-cell')).map(c => ({
+              label: c.querySelector('.kpi-label')?.innerText || '',
+              val: c.querySelector('.kpi-value')?.innerText || '',
+              sub: c.querySelector('.kpi-sub')?.innerText || '',
+              subH: c.querySelector('.kpi-sub')?.getBoundingClientRect().height || 0,
+            }));
+            const ticks = Array.from(document.querySelectorAll('#overviewTrendCard .x-axis-tick')).map(t => {
+              const r = t.getBoundingClientRect();
+              return { text: t.textContent || '', left: r.left, right: r.right };
+            });
+            const chainMeta = Array.from(document.querySelectorAll('#overviewChainStrip .chain-node-meta')).map(m => m.innerText || '');
+            return { cells, ticks, chainMeta };
+            """
+        )
+        cells = chk["cells"]
+        assert len(cells) == 4, f"{browser_name}: KPI 卡数量异常: {len(cells)}"
+        assert max(float(c["subH"]) for c in cells) <= 24.5, f"{browser_name} {vw}x{vh} {days}天: KPI 副标题折行 {cells}"
+        assert "净利率" in cells[2]["sub"] and "8193" not in cells[2]["sub"], f"{browser_name}: 净利卡副标题口径异常: {cells[2]}"
+        assert f"近 {days} 天动销" in cells[3]["sub"], f"{browser_name}: 第 4 卡缺少周期动销统计: {cells[3]}"
+        assert all("8193" not in txt for txt in chk["chainMeta"]), f"{browser_name}: 08 节点仍含畸形倍数: {chk['chainMeta']}"
+
+        ticks = chk["ticks"]
+        for i in range(1, len(ticks)):
+            assert ticks[i - 1]["right"] + 4.0 <= ticks[i]["left"], (
+                f"{browser_name} {vw}x{vh} {days}天: X 轴刻度碰撞 {ticks[i - 1]} vs {ticks[i]}"
+            )
+        snaps[days] = cells
+
+        if out_dir is not None and (
+            (browser_name == "chrome" and vw == 1440 and days in (7, 14))
+            or (browser_name == "edge" and vw == 1280 and days == 14)
+        ):
+            shot_p = out_dir / f"{browser_name}_{vw}_overview_{days}d.png"
+            cdp.screenshot(shot_p)
+            shots.append(shot_p)
+
+    for idx in (0, 1, 2):
+        distinct_vals = {snaps[d][idx]["val"] for d in (7, 14, 30)}
+        assert len(distinct_vals) == 3, f"{browser_name} {vw}x{vh}: 卡 {idx + 1} 主值在 7/14/30 天下未全部联动变化: {snaps}"
+    return shots
+
+
 def _verify_supply_interactive_loop(cdp: CdpSession, base_url: str, browser_name: str) -> None:
     """在首个浏览器上执行非破坏性零付费临时商品的打样 -> 锁主厂 -> 门禁解锁闭环，并完整清理。"""
     st, gen = _http_json(
@@ -364,6 +430,7 @@ def verify_browser(browser_name: str, browser_exe: str, base_url: str, out_dir: 
                 )
                 chain_txt = cdp.eval_js("return document.getElementById('overviewChainStrip')?.innerText || '';")
                 assert "寻源找厂" in chain_txt, f"{browser_name}: 8 段链路未展示 '02 寻源找厂': {chain_txt}"
+                saved_shots.extend(verify_overview_period_switching(cdp, browser_name, vw, vh, out_dir=out_dir))
                 _assert_layout_clean(cdp, browser_name, vw, vh, "overview")
                 if vw == 1440:
                     p_ov = out_dir / f"{browser_name}_{vw}_overview.png"
