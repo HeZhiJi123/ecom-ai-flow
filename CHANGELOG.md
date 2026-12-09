@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本规范，记录每个核心里程碑的功能演进与工程优化。
 
+## [v2.0.2] - 2026-12-09
+
+### 全仓稳健最简化重构（方案 A 深度瘦身与死代码清零）
+- **清理只写不读僵尸表与零引用方法**：移除 SQLite 僵尸表 `ai_cost_events`（及其索引与迁移写库）和 `schema_meta`，并在 V2 初始化中幂等清理历史旧表；删除 `create_order`、`list_orders`、`delete_product_erp_data`、`backfill_order_finance_entries`、`sync_public_crossborder_dataset` 等 5 个零引用方法/函数。
+- **彻底清零程序合成假实物图**：删除 `render_studio_product_image` 与 `_load_font` 及 `numpy`/`ImageDraw`/`ImageFont` 依赖，`_create_mock_product_image`、`/media/` 兜底与视频推广合成统一复用本地真实公开实拍图库（裸机无缓存时降级纯色测试占位）。
+- **合并薄壳模块与去重后台样板**：将 `workflow_runner.py` 对外入口并入 `dag_engine.py` 并删除 `_read_langflow_live_flow()`；消除 `review_rework_node.py` 重复的 `_stage_local_reference_image`；重构 `job_manager.py`，抽取 `_build_dag_tweaks` 与 `_launch_worker` 消除 5 个任务入口重复线程/异常样板。
+- **消融双轨旧路由与废弃前端/脚本遗产**：移除前端 0 引用的 3 条同步旧路由（`/api/products/run`、`/redraw`、`/video`），测试全面切至权威 `/api/jobs/...` 队列；清理 `style.css` 25 个废弃历史 CSS 类与 `@keyframes shimmer`；删除 `scripts/run_langflow.py` 并精简 `scripts/start_all.ps1` 为单进程启停（UTF-8 with BOM）。
+
 ## [v2.0.1] - 2026-12-09
 
 ### 概览页 7/14/30 天 KPI 全联动与趋势图刻度修复

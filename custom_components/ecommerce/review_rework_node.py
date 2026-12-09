@@ -1,44 +1,14 @@
 """Langflow 节点 4：人工审核门禁与打回定向返工（支持参考图以图生图）。"""
 
-import io
-from pathlib import Path
-import uuid
 from typing import Literal
 
 from langflow.custom import Component
 from langflow.io import DataInput, DropdownInput, MessageTextInput, Output
 from langflow.schema import Data
-from PIL import Image
 
-from ecom_core.config import get_settings
+from ecom_core.dag_engine import _stage_local_reference_image
 from ecom_core.models import ProductContext
 from ecom_core.pipeline import run_rework_step
-
-
-def _stage_local_reference_image(raw_ref: str) -> str:
-    """将 /media/... 路径透传，或安全校验并将本机参考图片落盘至媒体存储 _refs 目录。"""
-    cleaned = (raw_ref or "").strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("/media/"):
-        return cleaned
-    src = Path(cleaned)
-    if not src.is_file():
-        raise ValueError(f"参考图路径不存在：{cleaned}")
-
-    raw_bytes = src.read_bytes()
-    with Image.open(io.BytesIO(raw_bytes)) as im_check:
-        fmt = (im_check.format or "").upper()
-        im_check.verify()
-    if fmt not in {"PNG", "JPEG", "WEBP"}:
-        raise ValueError(f"参考图仅支持 PNG/JPEG/WEBP，当前为 {fmt}")
-
-    ext = ".jpg" if fmt == "JPEG" else (".webp" if fmt == "WEBP" else ".png")
-    target_dir = Path(get_settings().media_storage_dir).resolve() / "_refs"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    fname = f"ref_{uuid.uuid4().hex[:10]}{ext}"
-    (target_dir / fname).write_bytes(raw_bytes)
-    return f"/media/_refs/{fname}"
 
 
 class EcomReviewReworkComponent(Component):

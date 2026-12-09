@@ -14,7 +14,7 @@ from ecom_core.db import (
     get_conn,
     resolve_db_path,
 )
-from ecom_core.models import CostItem, ProductContext, StoreOrder
+from ecom_core.models import CostItem, ProductContext
 
 
 class EcomLedger:
@@ -108,7 +108,7 @@ class EcomLedger:
         return len(ctxs)
 
     def record_cost(self, ctx: ProductContext, item: CostItem) -> None:
-        """追加单次调用成本记录，更新商品总成本并同步归档至 ai_cost_events。"""
+        """追加单次调用成本记录并同步更新商品总成本与冷热双表快照。"""
         ctx.costs.append(item)
         ctx.updated_at = datetime.now().isoformat(timespec="seconds")
         proj = extract_product_projection(ctx)
@@ -124,27 +124,6 @@ class EcomLedger:
                     updated_at=excluded.updated_at
                 """,
                 (ctx.product_id, blob_json, ctx.updated_at),
-            )
-            conn.execute(
-                """
-                INSERT INTO ai_cost_events (
-                    product_id, run_id, stage, provider, model,
-                    input_tokens, output_tokens, cost_usd, duration_ms, is_mock, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ctx.product_id,
-                    ctx.run_id,
-                    item.stage,
-                    item.provider,
-                    item.model,
-                    int(item.input_tokens),
-                    int(item.output_tokens),
-                    float(item.cost_usd),
-                    int(item.duration_ms),
-                    1 if item.is_mock else 0,
-                    item.created_at,
-                ),
             )
 
     def get_product(self, product_id: str) -> ProductContext | None:
@@ -267,7 +246,7 @@ class EcomLedger:
         }
 
     def delete_product(self, product_id: str) -> bool:
-        """单事务级联删除指定商品及其关联投影、Blob、订单、成本事件、投放漏斗与履约 ERP 台账。"""
+        """单事务级联删除指定商品及其关联投影、Blob、订单、投放漏斗与履约 ERP 台账。"""
         with db_transaction(self.db_path) as conn:
             conn.execute("DELETE FROM orders WHERE product_id = ?", (product_id,))
             for tbl in (
@@ -275,7 +254,6 @@ class EcomLedger:
                 "erp_finance_ledger",
                 "erp_purchase_orders",
                 "erp_inventory",
-                "ai_cost_events",
                 "product_blobs",
                 "ad_metrics_hourly",
                 "ad_creatives",
@@ -291,54 +269,6 @@ class EcomLedger:
                     pass
             cur = conn.execute("DELETE FROM products WHERE product_id = ?", (product_id,))
             return cur.rowcount > 0
-
-    def create_order(self, order: StoreOrder) -> StoreOrder:
-        """写入一笔来自自研独立站前台的真实订单。"""
-        with db_transaction(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO orders (
-                    order_id, product_id, product_title, locale, currency,
-                    quantity, unit_price_usd, total_usd, customer_name,
-                    customer_email, shipping_country, status, fulfillment_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    order.order_id,
-                    order.product_id,
-                    order.product_title,
-                    order.locale,
-                    order.currency,
-                    int(order.quantity),
-                    float(order.unit_price_usd),
-                    float(order.total_usd),
-                    order.customer_name,
-                    order.customer_email,
-                    order.shipping_country,
-                    order.status,
-                    order.status,
-                    order.created_at,
-                ),
-            )
-        return order
-
-    def list_orders(
-        self,
-        limit: int = 100,
-        offset: int = 0,
-        status: str | None = None,
-    ) -> list[StoreOrder]:
-        """按创建时间倒序分页查询独立站订单。"""
-        conn = get_conn(self.db_path)
-        params: list[Any] = []
-        sql = "SELECT * FROM orders"
-        if status:
-            sql += " WHERE status = ?"
-            params.append(status.strip())
-        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
-        params.extend([max(1, int(limit)), max(0, int(offset))])
-        rows = conn.execute(sql, params).fetchall()
-        return [StoreOrder.model_validate(dict(r)) for r in rows]
 
     def list_orders_enriched(
         self,

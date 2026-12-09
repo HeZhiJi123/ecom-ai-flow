@@ -7,7 +7,6 @@
   .\scripts\start_all.ps1 stop
   .\scripts\start_all.ps1 status
   .\scripts\start_all.ps1 start -Auto
-  .\scripts\start_all.ps1 start -WithLangflow
 #>
 param(
     [Parameter(Position = 0)]
@@ -15,13 +14,9 @@ param(
     [string]$Action = "start",
 
     [string]$EnvName = "ecom-flow",
-    [switch]$OnlyDashboard,
-    [switch]$WithLangflow,
     [switch]$Auto,
     [string]$PipIndexUrl = ""
 )
-
-$EnableLangflow = [bool]($WithLangflow -and (-not $OnlyDashboard))
 
 $ErrorActionPreference = "Stop"
 
@@ -37,7 +32,6 @@ $EnvFile    = Join-Path $ProjectRoot ".env"
 $EnvExample = Join-Path $ProjectRoot ".env.example"
 
 $DashboardPort = 8501
-$LangflowPort  = 7860
 
 function Write-Step([string]$Msg) { Write-Host "`n==> $Msg" -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host "  [OK] $Msg" -ForegroundColor Green }
@@ -76,15 +70,14 @@ function Load-DotEnv {
             return
         }
     }
-    # 仅将脚本和 Langflow 所需的系统级变量注入进程环境；
-    # 业务侧 MOCK_MODE / LLM_* / IMAGE_* / VIDEO_* / SHOPIFY_* 由 Python 每次热读 .env
+    # 业务配置由 Python 每次热读 .env；此处仅读取脚本监听端口
     Get-Content $EnvFile -Encoding UTF8 | ForEach-Object {
         $line = $_.Trim()
         if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
             $idx = $line.IndexOf("=")
             $k = $line.Substring(0, $idx).Trim()
             $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
-            if ($k -like "LANGFLOW_*" -or $k -eq "OPS_DASHBOARD_PORT") {
+            if ($k -eq "OPS_DASHBOARD_PORT") {
                 if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
                     [Environment]::SetEnvironmentVariable($k, $v, "Process")
                 }
@@ -92,7 +85,6 @@ function Load-DotEnv {
         }
     }
     if ($env:OPS_DASHBOARD_PORT) { $script:DashboardPort = [int]$env:OPS_DASHBOARD_PORT }
-    if ($env:LANGFLOW_PORT)      { $script:LangflowPort  = [int]$env:LANGFLOW_PORT }
 }
 
 function Ensure-Directories {
@@ -207,7 +199,7 @@ function Select-CondaEnv {
 }
 
 # ------------------------------------------------------------------
-# 步骤 2：检查运行所需组件与中间件依赖（有则跳过，无则自动安装）
+# 步骤 2：检查运行所需组件与核心依赖（有则跳过，无则自动安装）
 # ------------------------------------------------------------------
 function Ensure-Dependencies($EnvInfo) {
     Write-Step "检查环境依赖与运行组件"
@@ -216,9 +208,6 @@ function Ensure-Dependencies($EnvInfo) {
 
     # 仅检测必需模块是否已安装；实际版本边界统一以项目根 requirements.txt 为单一真相源
     $requiredMods = @("fastapi", "uvicorn", "pydantic", "httpx", "bs4", "openai", "PIL")
-    if ($EnableLangflow) {
-        $requiredMods += "langflow"
-    }
 
     $hasMissing = $false
     foreach ($mod in $requiredMods) {
@@ -241,16 +230,11 @@ function Ensure-Dependencies($EnvInfo) {
         if ($PipIndexUrl) {
             $pipArgs += @("-i", $PipIndexUrl)
         }
-        if (-not $EnableLangflow) {
-            $pkgs = Get-Content $reqFile -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object {
-                $_ -and -not $_.StartsWith("#") -and $_ -notmatch '^langflow\b'
-            }
-            $pipArgs += $pkgs
-            Write-Warn "正在按 requirements.txt 补齐轻量核心依赖..."
-        } else {
-            $pipArgs += @("-r", $reqFile)
-            Write-Warn "正在按 requirements.txt 补齐含 Langflow 全量依赖..."
+        $pkgs = Get-Content $reqFile -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object {
+            $_ -and -not $_.StartsWith("#") -and $_ -notmatch '^langflow\b'
         }
+        $pipArgs += $pkgs
+        Write-Warn "正在按 requirements.txt 补齐轻量核心依赖..."
         & $EnvInfo.Python @pipArgs
         if ($LASTEXITCODE -ne 0) {
             Write-Err "依赖安装失败，请检查网络连接（或通过 -PipIndexUrl 指定镜像源）后重试。"
@@ -259,20 +243,6 @@ function Ensure-Dependencies($EnvInfo) {
         Write-Ok "缺失组件全部安装完成。"
     } else {
         Write-Ok "所有必需组件均已存在，跳过安装。"
-    }
-
-    # 检查 Langflow 管理员密码（仅在显式传入 -WithLangflow 时检查）
-    if ($EnableLangflow) {
-        if (-not $env:LANGFLOW_SUPERUSER) { $env:LANGFLOW_SUPERUSER = "admin" }
-        if (-not $env:LANGFLOW_SUPERUSER_PASSWORD -or $env:LANGFLOW_SUPERUSER_PASSWORD -eq "your_langflow_admin_password") {
-            if ($Auto) {
-                Write-Err "Auto 模式下需先在 .env 中设置 LANGFLOW_SUPERUSER_PASSWORD。"
-                exit 1
-            }
-            $secPwd = Read-Host "  请输入 Langflow 本地登录密码（用于 7860 端口登录，不能为 langflow）" -AsSecureString
-            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secPwd)
-            $env:LANGFLOW_SUPERUSER_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-        }
     }
 }
 
@@ -317,42 +287,26 @@ function Stop-Services {
         try {
             $raw = Get-Content $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($raw.dashboard) { $pids["dashboard"] = [int]$raw.dashboard }
-            if ($raw.langflow)  { $pids["langflow"]  = [int]$raw.langflow }
         } catch {}
     }
 
-    $hadLangflowPid = $pids.ContainsKey("langflow")
-    $targets = @("dashboard")
-    if ($EnableLangflow -or $hadLangflowPid) { $targets += "langflow" }
-
-    foreach ($t in $targets) {
-        if ($pids.ContainsKey($t)) {
-            $hadProc = [bool](Get-Process -Id $pids[$t] -ErrorAction SilentlyContinue)
-            if (Stop-TargetProcess -TargetPid $pids[$t] -Label $t) {
-                if ($hadProc) { $stoppedAny = $true }
-                $pids.Remove($t)
-            } else {
-                $allOk = $false
-            }
+    if ($pids.ContainsKey("dashboard")) {
+        $hadProc = [bool](Get-Process -Id $pids["dashboard"] -ErrorAction SilentlyContinue)
+        if (Stop-TargetProcess -TargetPid $pids["dashboard"] -Label "dashboard") {
+            if ($hadProc) { $stoppedAny = $true }
+            $pids.Remove("dashboard")
+        } else {
+            $allOk = $false
         }
     }
 
     # 兜底清理监听对应端口的残留进程
-    $portsToClean = @(
-        @{ Name = "运营工作台与独立站"; Port = $DashboardPort }
-    )
-    if ($EnableLangflow -or $hadLangflowPid) {
-        $portsToClean += @{ Name = "Langflow 画布"; Port = $LangflowPort }
-    }
-
-    foreach ($item in $portsToClean) {
-        $lpid = Get-ListeningPid $item.Port
-        if ($lpid) {
-            if (Stop-TargetProcess -TargetPid $lpid -Label "$($item.Name) 端口 $($item.Port)") {
-                $stoppedAny = $true
-            } else {
-                $allOk = $false
-            }
+    $lpid = Get-ListeningPid $DashboardPort
+    if ($lpid) {
+        if (Stop-TargetProcess -TargetPid $lpid -Label "运营工作台与独立站 端口 $DashboardPort") {
+            $stoppedAny = $true
+        } else {
+            $allOk = $false
         }
     }
 
@@ -376,20 +330,12 @@ function Show-Status {
     Write-Step "服务运行状态（目录：$ProjectRoot）"
     Load-DotEnv
     $dPid = Get-ListeningPid $DashboardPort
-    $lPid = Get-ListeningPid $LangflowPort
 
     if ($dPid) {
         Write-Ok "运营工作台     ：运行中  http://127.0.0.1:$DashboardPort       (PID: $dPid)"
         Write-Ok "自研独立站     ：运行中  http://127.0.0.1:$DashboardPort/store (单进程承载)"
     } else {
         Write-Warn "运营工作台     ：未启动  (端口 $DashboardPort)"
-    }
-    if ($lPid -or $EnableLangflow) {
-        if ($lPid) {
-            Write-Ok "Langflow 可选画布：运行中  http://127.0.0.1:$LangflowPort   (PID: $lPid)"
-        } else {
-            Write-Warn "Langflow 可选画布：未启动  (端口 $LangflowPort)"
-        }
     }
 }
 
@@ -399,30 +345,8 @@ function Start-Services {
 
     Write-Step "启动单进程全链路服务（原生异步 DAG 引擎已就绪）"
     $env:PYTHONPATH = $ProjectRoot
-    $env:LANGFLOW_COMPONENTS_PATH = Join-Path $ProjectRoot "custom_components"
 
     $pidMap = @{}
-    if (Test-Path $PidFile) {
-        try {
-            $raw = Get-Content $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($raw.dashboard) { $pidMap["dashboard"] = [int]$raw.dashboard }
-            if ($raw.langflow)  { $pidMap["langflow"]  = [int]$raw.langflow }
-        } catch {}
-    }
-
-    # 仅在显式 -WithLangflow 时同步流程文件并拉起独立 7860 进程
-    $FlowsDir = Join-Path $ProjectRoot "flows"
-    $DefaultFlowFile = Join-Path $FlowsDir "ecom_full_pipeline.json"
-    if ($EnableLangflow) {
-        if (-not (Test-Path $DefaultFlowFile)) {
-            Write-Warn "未检测到预置工作流，正在自动生成..."
-            & $envInfo.Python (Join-Path $ProjectRoot "scripts\build_default_flow.py")
-        }
-        $env:LANGFLOW_LOAD_FLOWS_PATH = $FlowsDir
-        $env:LANGFLOW_LOAD_FLOWS_OVERWRITE_ON_NAME_MATCH = "true"
-    }
-
-    # 启动核心单进程：运营工作台 + 原生 DAG + 自研独立站 + 经营沙盘 (8501)
     $existDash = Get-ListeningPid $DashboardPort
     if ($existDash) {
         Write-Warn "运营工作台已在运行 (PID: $existDash)，跳过重复启动。"
@@ -443,32 +367,6 @@ function Start-Services {
             Write-Ok "自研独立站已就绪：http://127.0.0.1:$DashboardPort/store"
         } else {
             Write-Err "运营工作台启动超时，请查看日志：$dashErr"
-        }
-    }
-
-    # 可选兼容：Langflow 画布 (7860)，默认不开启以节省约 600MB 内存与 30s 等待
-    if ($EnableLangflow) {
-        $existLf = Get-ListeningPid $LangflowPort
-        if ($existLf) {
-            Write-Warn "Langflow 画布已在运行 (PID: $existLf)，跳过重复启动。"
-            $pidMap["langflow"] = $existLf
-        } else {
-            $lfOut = Join-Path $LogsDir "langflow.log"
-            $lfErr = Join-Path $LogsDir "langflow.err.log"
-            $p2 = Start-Process -FilePath $envInfo.Python `
-                -ArgumentList @("scripts\run_langflow.py", "run", "--host", "127.0.0.1", "--port", "$LangflowPort") `
-                -WorkingDirectory $ProjectRoot `
-                -WindowStyle Hidden `
-                -RedirectStandardOutput $lfOut `
-                -RedirectStandardError $lfErr `
-                -PassThru
-            $pidMap["langflow"] = $p2.Id
-            Write-Warn "Langflow 正在后台加载组件（通常需 15～35 秒），等待端口 $LangflowPort 就绪..."
-            if (Wait-PortReady -Port $LangflowPort -TimeoutSec 60) {
-                Write-Ok "Langflow 画布已启动：http://127.0.0.1:$LangflowPort/flow/e0a1f001-0000-4000-8000-000000000001 (PID: $($p2.Id))"
-            } else {
-                Write-Warn "Langflow 仍在初始化中 (PID: $($p2.Id))，稍后可通过 .\scripts\start_all.ps1 status 或 logs\langflow.log 查看进度。"
-            }
         }
     }
 

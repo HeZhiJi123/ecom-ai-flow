@@ -176,8 +176,8 @@ def test_dynamic_dag_topology_mutation_and_rework_engine() -> None:
 
 
 def test_tweaks_match_random_suffix_node_ids() -> None:
-    """2. 验证画布节点重拖后随机 ID 后缀变化时，workflow_runner 仍能精准注参并触发 768P 预算降档。"""
-    from ecom_core.workflow_runner import load_active_flow, run_workflow_dag
+    """2. 验证画布节点重拖后随机 ID 后缀变化时，dag_engine 仍能精准注参并触发 768P 预算降档。"""
+    from ecom_core.dag_engine import load_active_flow, run_workflow_dag
 
     base_flow = json.loads((Path(__file__).resolve().parent.parent / "flows" / "ecom_full_pipeline.json").read_text(encoding="utf-8"))
     renamed_flow = _rename_video_node_suffix(base_flow, "EcomVideoComponent-RAND9")

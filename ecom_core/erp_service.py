@@ -278,13 +278,6 @@ class ErpService:
             ).fetchone()
         return dict(updated)
 
-    def delete_product_erp_data(self, product_id: str) -> None:
-        """单事务级联清理商品关联的 ERP 库存、采购单与财务流水。"""
-        with db_transaction(self.db_path) as conn:
-            conn.execute("DELETE FROM erp_finance_ledger WHERE product_id = ?", (product_id,))
-            conn.execute("DELETE FROM erp_purchase_orders WHERE product_id = ?", (product_id,))
-            conn.execute("DELETE FROM erp_inventory WHERE product_id = ?", (product_id,))
-
     def place_order_with_erp(
         self,
         ctx: ProductContext,
@@ -563,41 +556,6 @@ class ErpService:
                 fin_rows,
             )
         return len(items)
-
-    def backfill_order_finance_entries(self, ctx: ProductContext, order: StoreOrder) -> int:
-        """幂等为已存在的历史订单补齐 4 条财务分录（避免重复记账）。"""
-        conn = get_conn(self.db_path)
-        exists = conn.execute(
-            "SELECT 1 FROM erp_finance_ledger WHERE ref_type = 'order' AND ref_id = ? LIMIT 1",
-            (order.order_id,),
-        ).fetchone()
-        if exists:
-            return 0
-        splits = self._calc_order_split(ctx, order)
-        fin_rows = [
-            (
-                f"fin_{uuid.uuid4().hex[:8]}",
-                "order",
-                order.order_id,
-                ctx.product_id,
-                category,
-                direction,
-                float(amount),
-                memo,
-                order.created_at,
-            )
-            for category, direction, amount, memo in splits
-        ]
-        with db_transaction(self.db_path) as tx:
-            tx.executemany(
-                """
-                INSERT INTO erp_finance_ledger (
-                    entry_id, ref_type, ref_id, product_id, category, direction, amount_usd, memo, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                fin_rows,
-            )
-        return len(splits)
 
     def create_purchase_order(
         self,

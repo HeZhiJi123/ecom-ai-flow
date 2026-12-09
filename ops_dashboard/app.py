@@ -27,7 +27,7 @@ from ecom_core.crm_service import (
     trigger_abandoned_cart_recovery,
     validate_coupon,
 )
-from ecom_core.data_sources import fetch_hybrid_sourcing_candidates, find_cached_category_image, render_studio_product_image
+from ecom_core.data_sources import fetch_hybrid_sourcing_candidates, find_cached_category_image
 from ecom_core.db import close_db_connections, ensure_schema, get_conn
 from ecom_core.erp_service import ErpService, assert_role
 from ecom_core.fulfillment_service import (
@@ -64,14 +64,9 @@ from ecom_core.models import PricingConfig, ProductContext, StoreOrder
 from ecom_core.pipeline import (
     discover_trending_products,
     refresh_product_compliance,
-    resolve_ref_local_path,
-    run_creative_step,
     run_localize_step,
     run_publish_step,
-    run_redraw_step,
-    run_sourcing_step,
     run_unpublish_step,
-    run_video_step,
     suggest_media_prompts,
     sync_pending_video_tasks,
 )
@@ -94,7 +89,7 @@ from ecom_core.supplier_service import (
     list_suppliers_directory,
     update_sample_status,
 )
-from ecom_core.workflow_runner import export_flow_json, inspect_active_flow
+from ecom_core.dag_engine import export_flow_json, inspect_active_flow
 
 
 @asynccontextmanager
@@ -183,7 +178,7 @@ _MAX_REF_UPLOAD_BYTES = 8 * 1024 * 1024
 
 @app.get("/media/{file_path:path}")
 def get_media_file(file_path: str) -> FileResponse:
-    """按实时配置的媒体目录安全提供图片与视频文件（支持 Range 分段与批量商品按需影棚主图渲染）。"""
+    """按实时配置的媒体目录安全提供图片与视频文件（支持 Range 分段与真图缓存命中）。"""
     base = Path(get_settings().media_storage_dir).resolve()
     rel_clean = file_path.lstrip("/")
     target = (base / rel_clean).resolve()
@@ -194,22 +189,17 @@ def get_media_file(file_path: str) -> FileResponse:
         if len(rel_parts) == 2 and rel_parts[1] in {"hero.png", "hero.jpg"}:
             pid = rel_parts[0]
             row = get_conn().execute(
-                "SELECT raw_title, category, selling_price_usd FROM products WHERE product_id = ? LIMIT 1",
+                "SELECT category FROM products WHERE product_id = ? LIMIT 1",
                 (pid,),
             ).fetchone()
             if row:
-                cat_str = str(row["category"] or "智能家居")
-                cached_real = find_cached_category_image(cat_str, seed_index=abs(hash(pid)))
+                cached_real = find_cached_category_image(
+                    str(row["category"] or "智能家居"),
+                    seed_index=abs(hash(pid)),
+                )
                 if cached_real is not None:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(cached_real, target)
-                else:
-                    render_studio_product_image(
-                        save_path=target,
-                        title=str(row["raw_title"] or pid),
-                        category=cat_str,
-                        price_usd=float(row["selling_price_usd"] or 49.9),
-                    )
         if not target.is_file():
             raise HTTPException(status_code=404, detail="媒体文件不存在")
     return FileResponse(target)
@@ -718,29 +708,6 @@ def api_suggest_prompts(req: SuggestPromptsRequest) -> dict[str, str]:
         raise HTTPException(status_code=400, detail=f"生成提示词失败：{exc}") from exc
 
 
-@app.post("/api/products/run")
-def api_run_pipeline(req: NewTaskRequest) -> dict[str, Any]:
-    """发起一条新的选品 -> 生图文案 -> 短视频（按勾选）全链路任务，进入待审核队列。"""
-    try:
-        img_count = max(1, min(int(req.image_count), 4))
-        ctx = run_sourcing_step(req.source_input, estimated_cost_usd=req.estimated_cost_usd)
-        ctx = run_creative_step(
-            ctx,
-            image_count=img_count,
-            custom_image_prompt=req.custom_image_prompt.strip() or None,
-        )
-        ctx = run_video_step(
-            ctx,
-            force=req.generate_video,
-            custom_video_prompt=(req.custom_video_prompt.strip() or None) if req.generate_video else None,
-            video_size=req.video_size if req.generate_video else None,
-            video_ratio=req.video_ratio if req.generate_video else None,
-        )
-        return _serialize_product(ctx)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"任务执行失败：{exc}") from exc
-
-
 @app.post("/api/products/{product_id}/review")
 def api_update_review(product_id: str, req: ReviewUpdateRequest) -> dict[str, Any]:
     """运营行内修改标题/卖点/定价或勾选采纳素材，并实时触发合规重检。"""
@@ -782,50 +749,6 @@ def api_localize_product(
         return _serialize_product(ctx)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"生成多语言失败：{exc}") from exc
-
-
-@app.post("/api/products/{product_id}/redraw")
-def api_redraw_image(product_id: str, req: RedrawRequest) -> dict[str, Any]:
-    """运营按自定义提示词或参考效果图直接生图/微调重绘（1-4 张）。"""
-    if not req.feedback_prompt.strip() and not req.reference_image_url.strip():
-        raise HTTPException(status_code=400, detail="请输入生图提示词或上传参考效果图")
-    _, ctx = _get_product_or_404(product_id)
-    try:
-        ref_local = resolve_ref_local_path(req.reference_image_url)
-        ctx = run_redraw_step(
-            ctx,
-            req.feedback_prompt,
-            mode=req.mode,
-            count=req.count,
-            reference_image_path=ref_local,
-        )
-        return _serialize_product(ctx)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"生成图片失败：{exc}") from exc
-
-
-@app.post("/api/products/{product_id}/video")
-def api_generate_video(
-    product_id: str,
-    req: VideoGenerateRequest | None = Body(default=None),
-) -> dict[str, Any]:
-    """针对审核商品单点生成 5 秒展示短视频（默认锁定主图首帧，支持指定图片/比例/清晰度）。"""
-    _, ctx = _get_product_or_404(product_id)
-    try:
-        ref_path = resolve_ref_local_path(req.reference_image_url) if req and req.reference_image_url else None
-        ctx = run_video_step(
-            ctx,
-            force=True,
-            custom_video_prompt=(req.prompt.strip() or None) if req else None,
-            video_size=req.size if req else None,
-            video_ratio=req.ratio if req else None,
-            source_image_asset_id=(req.source_image_asset_id.strip() or None) if req else None,
-            reference_image_path=ref_path,
-            use_first_frame=bool(req.use_first_frame) if req else True,
-        )
-        return _serialize_product(ctx)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"生成短视频失败：{exc}") from exc
 
 
 @app.post("/api/products/{product_id}/reject")

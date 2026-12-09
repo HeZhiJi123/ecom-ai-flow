@@ -18,8 +18,7 @@ import time
 from typing import Any
 
 import httpx
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 from ecom_core.config import is_offline_demo_mode
 from ecom_core.db import db_transaction, ensure_schema, get_conn, resolve_db_path
@@ -1096,20 +1095,6 @@ async def sync_public_crossborder_dataset_async(timeout_sec: float = 20.0) -> di
     return payload
 
 
-def sync_public_crossborder_dataset(timeout_sec: float = 20.0) -> dict[str, Any]:
-    """同步包装函数：拉取并落盘真实公开跨境数据集快照。"""
-    try:
-        asyncio.get_running_loop()
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, sync_public_crossborder_dataset_async(timeout_sec=timeout_sec)).result(
-                timeout=timeout_sec + 8.0
-            )
-    except RuntimeError:
-        return asyncio.run(sync_public_crossborder_dataset_async(timeout_sec=timeout_sec))
-
-
 def _read_market_cache(cache_key: str, db_path: str | None = None) -> list[dict[str, Any]] | None:
     resolved = resolve_db_path(db_path)
     ensure_schema(resolved)
@@ -1245,89 +1230,6 @@ def fetch_hybrid_sourcing_candidates(
     }
 
 
-def _load_font(size: int) -> Any:
-    candidates = (
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    )
-    for fp in candidates:
-        if os.path.exists(fp):
-            try:
-                return ImageFont.truetype(fp, size=size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
-
-
-def render_studio_product_image(
-    save_path: Path,
-    title: str,
-    category: str = "智能家居",
-    price_usd: float = 49.9,
-    variant_idx: int = 0,
-) -> Path:
-    """零费用高保真影棚级商拍 PNG 主图合成器（支持差异化构图与中英清晰排版）。"""
-    save_path.parent.mkdir(parents=True, exist_ok=True)
-    tpl = CATEGORY_TEMPLATES.get(category) or list(CATEGORY_TEMPLATES.values())[variant_idx % len(CATEGORY_TEMPLATES)]
-    bg_base, ink_dark, accent = tpl["palette"]
-
-    # 多套配色变体提升同款多图区分度
-    if variant_idx % 3 == 1:
-        bg_base = (max(210, bg_base[0] - 12), max(210, bg_base[1] - 8), max(210, bg_base[2] - 4))
-    elif variant_idx % 3 == 2:
-        bg_base = (min(250, bg_base[0] + 6), min(250, bg_base[1] + 5), min(250, bg_base[2] + 3))
-
-    w, h = 800, 800
-    # 径向渐层影棚背景（numpy 向量化合成 < 10 ms）
-    yy, xx = np.mgrid[0:h, 0:w]
-    dist = np.sqrt(((xx - w * 0.5) / (w * 0.65)) ** 2 + ((yy - h * 0.44) / (h * 0.65)) ** 2)
-    glow = np.clip(1.0 - dist, 0.0, 1.0)
-    arr = np.zeros((h, w, 3), dtype=np.uint8)
-    for c in range(3):
-        center_c = min(255, bg_base[c] + 18)
-        edge_c = max(180, bg_base[c] - 18)
-        arr[:, :, c] = np.clip(edge_c + glow * (center_c - edge_c), 0, 255).astype(np.uint8)
-
-    img = Image.fromarray(arr, mode="RGB")
-    draw = ImageDraw.Draw(img)
-
-    # 影棚台面地平线与底部柔影
-    draw.rectangle([0, 560, w, h], fill=(max(185, bg_base[0] - 16), max(185, bg_base[1] - 16), max(185, bg_base[2] - 16)))
-    draw.ellipse([210, 525, 590, 595], fill=(max(145, bg_base[0] - 46), max(145, bg_base[1] - 46), max(145, bg_base[2] - 46)))
-
-    # 中心高级工业产品几何轮廓（不同视角呈现正面/45度微转）
-    shift_x = (variant_idx % 3 - 1) * 18
-    # 底座
-    draw.rounded_rectangle([265 + shift_x, 470, 535 + shift_x, 565], radius=22, fill=ink_dark)
-    # 主体圆柱/立柱
-    draw.rounded_rectangle([295 + shift_x, 220, 505 + shift_x, 495], radius=48, fill=(252, 252, 252), outline=ink_dark, width=4)
-    # 金属装饰腰线与光晕球芯
-    draw.rounded_rectangle([320 + shift_x, 250, 480 + shift_x, 385], radius=34, fill=accent)
-    draw.ellipse([362 + shift_x, 275, 438 + shift_x, 351], fill=(255, 248, 232))
-    # 右上高光镜面条
-    draw.rounded_rectangle([465 + shift_x, 260, 482 + shift_x, 445], radius=8, fill=(235, 240, 245))
-
-    # 顶部品牌与视角标
-    f_badge = _load_font(20)
-    f_title = _load_font(30)
-    f_sub = _load_font(20)
-    scene_tags = ("主图标准视角", "45° 质感特写", "桌面氛围场景", "微距工艺细节")
-    draw.rounded_rectangle([48, 44, 240, 82], radius=16, fill=ink_dark)
-    draw.text((66, 51), "NOVA STUDIO", fill=(255, 255, 255), font=f_badge)
-    draw.text((590, 52), scene_tags[variant_idx % len(scene_tags)], fill=ink_dark, font=f_sub)
-
-    # 底部产品信息卡
-    draw.rounded_rectangle([52, 622, 748, 748], radius=18, fill=(255, 255, 255), outline=(222, 226, 232), width=2)
-    short_title = (title[:22] + "...") if len(title) > 22 else title
-    draw.text((80, 646), short_title or "精品跨境选品", fill=ink_dark, font=f_title)
-    draw.text((80, 696), f"{category} · 建议零售价 ${price_usd:.2f} · Studio 质感主图", fill=(100, 112, 128), font=f_sub)
-
-    img.save(save_path, format="PNG")
-    return save_path
-
-
 def render_kenburns_promo_video(
     source_image_path: Path | None,
     output_mp4_path: Path,
@@ -1336,7 +1238,8 @@ def render_kenburns_promo_video(
     duration_sec: float = 2.0,
     fps: int = 12,
 ) -> bool:
-    """零费用合成可播放的 H.264 MP4 商品短视频（围绕首帧主图执行平滑 Ken Burns 推进动效）。"""
+    """零费用合成可播放的 H.264 MP4 商品短视频（围绕真实首帧主图执行平滑 Ken Burns 推进动效）。"""
+    _ = title
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return False
@@ -1350,16 +1253,10 @@ def render_kenburns_promo_video(
     }
     target_w, target_h = dims_map.get((ratio or "16:9").strip(), (640, 360))
 
-    if source_image_path and Path(source_image_path).is_file():
-        base_img = Image.open(source_image_path).convert("RGB")
-    else:
-        tmp_img = output_mp4_path.with_suffix(".tmp_frame.png")
-        render_studio_product_image(tmp_img, title=title or "精选爆品", variant_idx=0)
-        base_img = Image.open(tmp_img).convert("RGB")
-        try:
-            tmp_img.unlink(missing_ok=True)
-        except OSError:
-            pass
+    resolved_src = Path(source_image_path) if source_image_path and Path(source_image_path).is_file() else find_cached_category_image(seed_index=0)
+    if not resolved_src or not resolved_src.is_file():
+        return False
+    base_img = Image.open(resolved_src).convert("RGB")
 
     # 先适配铺满基础放大画布，避免缩放采样反复重建大幅图像
     sw, sh = base_img.size

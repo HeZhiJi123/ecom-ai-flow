@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from ecom_core.cost_tracker import EcomLedger
+import ecom_core.dag_engine as dag_engine
 from ecom_core.job_queue import (
     JobState,
     append_job_event as _append_job_event,
@@ -16,8 +17,8 @@ from ecom_core.job_queue import (
     update_job as _update_job,
 )
 from ecom_core.model_gateway import VideoTaskPendingError
+from ecom_core.models import ProductContext
 import ecom_core.pipeline as pipeline_mod
-import ecom_core.workflow_runner as workflow_runner
 
 __all__ = [
     "JobState",
@@ -31,23 +32,122 @@ __all__ = [
 ]
 
 
+def _is_video_pending_error(exc: Exception) -> bool:
+    """判断异常是否属于云端视频生成中（已保留 task_id 凭证待零费用同步）。"""
+    return isinstance(exc, VideoTaskPendingError) or (
+        "task_id=" in str(exc) and "同步云端视频" in str(exc)
+    )
+
+
+def _require_product(product_id: str, *, in_worker: bool = False) -> ProductContext:
+    """加载商品上下文，不存在时按调用阶段抛出 KeyError（API 前置）或 RuntimeError（后台任务）。"""
+    ctx = EcomLedger().get_product(product_id)
+    if not ctx:
+        if in_worker:
+            raise RuntimeError("未找到该商品")
+        raise KeyError("未找到该商品")
+    return ctx
+
+
+def _launch_worker(
+    job: JobState,
+    body: Callable[[], None],
+    *,
+    fail_event_stage: str = "",
+    fail_event_title: str = "工作流执行异常",
+    pending_event_title: str = "",
+    video_pending_aware: bool = False,
+) -> dict[str, Any]:
+    """统一封装后台工作线程提交、异常状态落盘与最新作业快照返回。"""
+
+    def _worker() -> None:
+        try:
+            body()
+        except Exception as exc:
+            is_pending = video_pending_aware and _is_video_pending_error(exc)
+            if fail_event_stage:
+                title = pending_event_title if (is_pending and pending_event_title) else fail_event_title
+                _append_job_event(job.job_id, fail_event_stage, title, str(exc))
+            _update_job(
+                job.job_id,
+                status="failed",
+                stage="待同步取回" if is_pending else "失败",
+                error=str(exc),
+            )
+
+    submit_worker(_worker)
+    return get_job(job.job_id) or job.to_public_dict()
+
+
 def _steps_from_flow_meta(flow_meta: dict[str, Any]) -> list[dict[str, Any]]:
     """根据当前生效画布拓扑动态生成作业步骤轨道。"""
-    steps: list[dict[str, Any]] = []
-    for node in flow_meta.get("nodes") or []:
-        steps.append(
-            {
-                "id": str(node["id"]),
-                "prefix": str(node.get("prefix") or node["id"]),
-                "component_type": str(node.get("component_type") or ""),
-                "label": str(node.get("display_name") or node["id"]),
-                "status": "pending",
-                "duration_ms": 0,
-                "cost_usd": 0.0,
-                "summary": str(node.get("description") or "")[:48],
-            }
-        )
-    return steps
+    return [
+        {
+            "id": str(node["id"]),
+            "prefix": str(node.get("prefix") or node["id"]),
+            "component_type": str(node.get("component_type") or ""),
+            "label": str(node.get("display_name") or node["id"]),
+            "status": "pending",
+            "duration_ms": 0,
+            "cost_usd": 0.0,
+            "summary": str(node.get("description") or "")[:48],
+        }
+        for node in (flow_meta.get("nodes") or [])
+    ]
+
+
+def _build_dag_tweaks(
+    *,
+    auto_discover: bool,
+    source_input: str,
+    estimated_cost_usd: float,
+    image_count: int,
+    auto_localize: bool,
+    video_policy: str,
+    budget_limit_cny: float,
+    video_ratio: str,
+    custom_image_prompt: str = "",
+    custom_video_prompt: str = "",
+    sync_erp_inventory: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """构造标准 5 节点 DAG 引擎注参字典，供人工建品与 AI 全自动选品共用。"""
+    return {
+        "EcomSourcingComponent": {
+            "auto_discover": auto_discover,
+            "source_input": source_input,
+            "estimated_cost_usd": float(estimated_cost_usd),
+            "use_store_memory": True,
+        },
+        "EcomCreativeComponent": {
+            "image_count": int(image_count),
+            "auto_localize": bool(auto_localize),
+            "consistent_series_from_first_image": True,
+            "use_store_memory": True,
+            "custom_image_prompt": custom_image_prompt,
+            "reference_image_path": "",
+        },
+        "EcomVideoComponent": {
+            "video_policy": video_policy,
+            "budget_limit_cny": float(budget_limit_cny),
+            "use_generated_image_as_first_frame": True,
+            "refine_prompt_with_brain": True,
+            "source_image_asset_id": "",
+            "video_ratio": video_ratio,
+            "custom_video_prompt": custom_video_prompt,
+        },
+        "EcomReviewReworkComponent": {
+            "review_action": "wait_for_review",
+            "feedback_text": "",
+            "reference_image": "",
+            "rework_target": "auto",
+        },
+        "EcomShopifyPublishComponent": {
+            "channel": "self_hosted",
+            "publish_immediately": False,
+            "require_review_approval": True,
+            "sync_erp_inventory": bool(sync_erp_inventory),
+        },
+    }
 
 
 def _make_vertex_progress_handler(
@@ -58,7 +158,7 @@ def _make_vertex_progress_handler(
     total_nodes: int,
     accumulated_pids: list[str],
     spent_box: list[float],
-) -> Any:
+) -> Callable[[dict[str, Any]], None]:
     """将工作流每个完成节点回调统一映射为持久化步骤状态与时间线证据流。"""
     done_in_round = [0]
 
@@ -124,8 +224,7 @@ def _make_vertex_progress_handler(
         costs = out_dict.get("costs") if isinstance(out_dict.get("costs"), list) else []
         if costs:
             cur_usd = sum(float(c.get("cost_usd") or 0.0) for c in costs if isinstance(c, dict))
-            base_spent = spent_box[0]
-            _update_job(job_id, spent_cny=round((base_spent + cur_usd) * 7.2, 4))
+            _update_job(job_id, spent_cny=round((spent_box[0] + cur_usd) * 7.2, 4))
 
         _append_job_event(
             job_id,
@@ -151,7 +250,7 @@ def submit_pipeline_job(
 ) -> dict[str, Any]:
     """异步提交人工建品 / 竞品链接任务（由原生 DAG 引擎执行并落盘持久化）。"""
     img_count = max(1, min(int(image_count), 4))
-    flow_meta = workflow_runner.inspect_active_flow()
+    flow_meta = dag_engine.inspect_active_flow()
     steps = _steps_from_flow_meta(flow_meta)
     job = _create_job(
         "pipeline",
@@ -161,79 +260,49 @@ def submit_pipeline_job(
         flow_name=str(flow_meta.get("flow_name") or ""),
     )
 
-    def _worker() -> None:
+    def _run() -> None:
         pids: list[str] = []
         spent_box = [0.0]
-        try:
-            _update_job(job.job_id, status="running", progress=10, stage="驱动工作流执行")
-            if steps:
-                _set_job_step(job.job_id, steps[0]["id"], "running", "正在运行工作流节点...")
+        _update_job(job.job_id, status="running", progress=10, stage="驱动工作流执行")
+        if steps:
+            _set_job_step(job.job_id, steps[0]["id"], "running", "正在运行工作流节点...")
 
-            handler = _make_vertex_progress_handler(
-                job.job_id,
-                run_idx=0,
-                run_total=1,
-                total_nodes=max(len(steps), 1),
-                accumulated_pids=pids,
-                spent_box=spent_box,
-            )
-            vid_policy = (video_size or "768P") if generate_video else "skip"
-            result = workflow_runner.run_workflow_dag(
-                tweaks_by_component={
-                    "EcomSourcingComponent": {
-                        "auto_discover": False,
-                        "source_input": source_input.strip(),
-                        "estimated_cost_usd": float(estimated_cost_usd),
-                        "use_store_memory": True,
-                    },
-                    "EcomCreativeComponent": {
-                        "image_count": img_count,
-                        "auto_localize": False,
-                        "consistent_series_from_first_image": True,
-                        "use_store_memory": True,
-                        "custom_image_prompt": custom_image_prompt.strip(),
-                        "reference_image_path": "",
-                    },
-                    "EcomVideoComponent": {
-                        "video_policy": vid_policy,
-                        "budget_limit_cny": 1.0,
-                        "use_generated_image_as_first_frame": True,
-                        "refine_prompt_with_brain": True,
-                        "source_image_asset_id": "",
-                        "video_ratio": video_ratio or "adaptive",
-                        "custom_video_prompt": custom_video_prompt.strip(),
-                    },
-                    "EcomReviewReworkComponent": {
-                        "review_action": "wait_for_review",
-                        "feedback_text": "",
-                        "reference_image": "",
-                        "rework_target": "auto",
-                    },
-                    "EcomShopifyPublishComponent": {
-                        "channel": "self_hosted",
-                        "publish_immediately": False,
-                        "require_review_approval": True,
-                        "sync_erp_inventory": False,
-                    },
-                },
-                on_vertex_done=handler,
-                job_id=job.job_id,
-            )
-            final_pid = str((result.get("final_context_data") or {}).get("product_id") or (pids[0] if pids else ""))
-            _update_job(
-                job.job_id,
-                status="completed",
-                progress=100,
-                stage="已完成",
-                product_id=final_pid,
-                product_ids=pids or ([final_pid] if final_pid else []),
-            )
-        except Exception as exc:
-            _append_job_event(job.job_id, "workflow", "工作流执行异常", str(exc))
-            _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
+        handler = _make_vertex_progress_handler(
+            job.job_id,
+            run_idx=0,
+            run_total=1,
+            total_nodes=max(len(steps), 1),
+            accumulated_pids=pids,
+            spent_box=spent_box,
+        )
+        result = dag_engine.run_workflow_dag(
+            tweaks_by_component=_build_dag_tweaks(
+                auto_discover=False,
+                source_input=source_input.strip(),
+                estimated_cost_usd=float(estimated_cost_usd),
+                image_count=img_count,
+                auto_localize=False,
+                video_policy=(video_size or "768P") if generate_video else "skip",
+                budget_limit_cny=1.0,
+                video_ratio=video_ratio or "adaptive",
+                custom_image_prompt=custom_image_prompt.strip(),
+                custom_video_prompt=custom_video_prompt.strip(),
+                sync_erp_inventory=False,
+            ),
+            on_vertex_done=handler,
+            job_id=job.job_id,
+        )
+        final_pid = str((result.get("final_context_data") or {}).get("product_id") or (pids[0] if pids else ""))
+        _update_job(
+            job.job_id,
+            status="completed",
+            progress=100,
+            stage="已完成",
+            product_id=final_pid,
+            product_ids=pids or ([final_pid] if final_pid else []),
+        )
 
-    submit_worker(_worker)
-    return get_job(job.job_id) or job.to_public_dict()
+    return _launch_worker(job, _run, fail_event_stage="workflow", fail_event_title="工作流执行异常")
 
 
 def submit_autopilot_job(
@@ -250,7 +319,7 @@ def submit_autopilot_job(
     limit_cny = max(0.0, float(budget_limit_cny if budget_limit_cny is not None else 0.50))
     focus_label = niche.strip() or "全品类蓝海自动挖掘"
 
-    flow_meta = workflow_runner.inspect_active_flow()
+    flow_meta = dag_engine.inspect_active_flow()
     steps = _steps_from_flow_meta(flow_meta)
     job = _create_job(
         "autopilot",
@@ -261,91 +330,60 @@ def submit_autopilot_job(
         flow_name=str(flow_meta.get("flow_name") or ""),
     )
 
-    def _worker() -> None:
+    def _run() -> None:
         created_pids: list[str] = []
         spent_box = [0.0]
-        try:
-            _update_job(job.job_id, status="running", progress=6, stage="加载工作流拓扑")
-            _append_job_event(
+        _update_job(job.job_id, status="running", progress=6, stage="加载工作流拓扑")
+        _append_job_event(
+            job.job_id,
+            "workflow",
+            f"启动工作流引擎（{flow_meta.get('source_label')} · {len(steps)} 个节点）",
+            f"工作流：{flow_meta.get('flow_name')}，目标赛道：{focus_label}",
+        )
+
+        for idx in range(run_cnt):
+            round_steps = _steps_from_flow_meta(flow_meta)
+            if round_steps:
+                round_steps[0]["status"] = "running"
+            _update_job(job.job_id, steps=round_steps)
+
+            handler = _make_vertex_progress_handler(
                 job.job_id,
-                "workflow",
-                f"启动工作流引擎（{flow_meta.get('source_label')} · {len(steps)} 个节点）",
-                f"工作流：{flow_meta.get('flow_name')}，目标赛道：{focus_label}",
+                run_idx=idx,
+                run_total=run_cnt,
+                total_nodes=max(len(round_steps), 1),
+                accumulated_pids=created_pids,
+                spent_box=spent_box,
             )
-
-            for idx in range(run_cnt):
-                round_steps = _steps_from_flow_meta(flow_meta)
-                if round_steps:
-                    round_steps[0]["status"] = "running"
-                _update_job(job.job_id, steps=round_steps)
-
-                handler = _make_vertex_progress_handler(
-                    job.job_id,
-                    run_idx=idx,
-                    run_total=run_cnt,
-                    total_nodes=max(len(round_steps), 1),
-                    accumulated_pids=created_pids,
-                    spent_box=spent_box,
-                )
-                result = workflow_runner.run_workflow_dag(
-                    tweaks_by_component={
-                        "EcomSourcingComponent": {
-                            "auto_discover": True,
-                            "source_input": niche.strip(),
-                            "estimated_cost_usd": 8.5,
-                            "use_store_memory": True,
-                        },
-                        "EcomCreativeComponent": {
-                            "image_count": img_cnt,
-                            "auto_localize": bool(auto_localize),
-                            "consistent_series_from_first_image": True,
-                            "use_store_memory": True,
-                            "custom_image_prompt": "",
-                            "reference_image_path": "",
-                        },
-                        "EcomVideoComponent": {
-                            "video_policy": video_policy,
-                            "budget_limit_cny": limit_cny,
-                            "use_generated_image_as_first_frame": True,
-                            "refine_prompt_with_brain": True,
-                            "source_image_asset_id": "",
-                            "video_ratio": "adaptive",
-                            "custom_video_prompt": "",
-                        },
-                        "EcomReviewReworkComponent": {
-                            "review_action": "wait_for_review",
-                            "feedback_text": "",
-                            "reference_image": "",
-                            "rework_target": "auto",
-                        },
-                        "EcomShopifyPublishComponent": {
-                            "channel": "self_hosted",
-                            "publish_immediately": False,
-                            "require_review_approval": True,
-                            "sync_erp_inventory": True,
-                        },
-                    },
-                    on_vertex_done=handler,
-                    job_id=job.job_id,
-                )
-                final_data = result.get("final_context_data") or {}
-                item_usd = sum(float(c.get("cost_usd") or 0.0) for c in (final_data.get("costs") or []) if isinstance(c, dict))
-                spent_box[0] += item_usd
-                _update_job(job.job_id, spent_cny=round(spent_box[0] * 7.2, 4))
-
-            _append_job_event(
-                job.job_id,
-                "review",
-                "工作流全链路执行完成，已进入人工审核台",
-                f"共产出 {len(created_pids)} 款商品，等待审核官确认上架或打回返工",
+            result = dag_engine.run_workflow_dag(
+                tweaks_by_component=_build_dag_tweaks(
+                    auto_discover=True,
+                    source_input=niche.strip(),
+                    estimated_cost_usd=8.5,
+                    image_count=img_cnt,
+                    auto_localize=bool(auto_localize),
+                    video_policy=video_policy,
+                    budget_limit_cny=limit_cny,
+                    video_ratio="adaptive",
+                    sync_erp_inventory=True,
+                ),
+                on_vertex_done=handler,
+                job_id=job.job_id,
             )
-            _update_job(job.job_id, status="completed", progress=100, stage="已完成")
-        except Exception as exc:
-            _append_job_event(job.job_id, "workflow", "工作流执行异常", str(exc))
-            _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
+            final_data = result.get("final_context_data") or {}
+            item_usd = sum(float(c.get("cost_usd") or 0.0) for c in (final_data.get("costs") or []) if isinstance(c, dict))
+            spent_box[0] += item_usd
+            _update_job(job.job_id, spent_cny=round(spent_box[0] * 7.2, 4))
 
-    submit_worker(_worker)
-    return get_job(job.job_id) or job.to_public_dict()
+        _append_job_event(
+            job.job_id,
+            "review",
+            "工作流全链路执行完成，已进入人工审核台",
+            f"共产出 {len(created_pids)} 款商品，等待审核官确认上架或打回返工",
+        )
+        _update_job(job.job_id, status="completed", progress=100, stage="已完成")
+
+    return _launch_worker(job, _run, fail_event_stage="workflow", fail_event_title="工作流执行异常")
 
 
 def submit_rework_job(
@@ -355,17 +393,14 @@ def submit_rework_job(
     targets: list[Literal["copy", "image", "video"]] | None = None,
 ) -> dict[str, Any]:
     """异步提交审核打回返工任务：经原生 DAG 引擎驱动 EcomReviewRework 节点执行。"""
-    ledger = EcomLedger()
-    ctx = ledger.get_product(product_id)
-    if not ctx:
-        raise KeyError("未找到该商品")
+    ctx = _require_product(product_id)
     if ctx.status == "published":
         raise ValueError("商品已正式上架，请先下架后再发起打回返工")
     if not (feedback_text or "").strip() and not (reference_image_url or "").strip():
         raise ValueError("请至少填写打回修改意见或提供一张参考效果图")
 
     routed, routing_reason = pipeline_mod.route_rework_intent(feedback_text, reference_image_url, targets)
-    flow_meta = workflow_runner.inspect_active_flow()
+    flow_meta = dag_engine.inspect_active_flow()
     job = _create_job(
         "rework",
         title=f"打回返工 · {ctx.raw_title[:42]}",
@@ -385,51 +420,38 @@ def submit_rework_job(
         routing_reason,
     )
 
-    def _worker() -> None:
-        try:
-            _update_job(job.job_id, status="running", progress=18, stage=f"返工节点 {'/'.join(routed)}")
-            fresh_ctx = EcomLedger().get_product(product_id)
-            if not fresh_ctx:
-                raise RuntimeError("未找到该商品")
+    def _run() -> None:
+        _update_job(job.job_id, status="running", progress=18, stage=f"返工节点 {'/'.join(routed)}")
+        fresh_ctx = _require_product(product_id, in_worker=True)
+        for t in routed:
+            _set_job_step(job.job_id, t, "running", "工作流节点重跑中...")
 
-            for t in routed:
-                _set_job_step(job.job_id, t, "running", "工作流节点重跑中...")
+        res = dag_engine.run_rework_via_workflow(
+            fresh_ctx,
+            feedback_text=feedback_text,
+            reference_image_url=reference_image_url,
+            targets=targets,
+            job_id=job.job_id,
+        )
+        for t in routed:
+            _set_job_step(job.job_id, t, "done", "返工完成")
+        rw_hist = (res.get("final_context_data") or {}).get("rework_history") or []
+        _append_job_event(
+            job.job_id,
+            "review",
+            "工作流返工节点执行完成，商品已回到待审核",
+            f"第 {len(rw_hist)} 轮修订已落库",
+        )
+        _update_job(job.job_id, status="completed", progress=100, stage="返工完成")
 
-            res = workflow_runner.run_rework_via_workflow(
-                fresh_ctx,
-                feedback_text=feedback_text,
-                reference_image_url=reference_image_url,
-                targets=targets,
-                job_id=job.job_id,
-            )
-            for t in routed:
-                _set_job_step(job.job_id, t, "done", "返工完成")
-            final_data = res.get("final_context_data") or {}
-            rw_hist = final_data.get("rework_history") or []
-            _append_job_event(
-                job.job_id,
-                "review",
-                "工作流返工节点执行完成，商品已回到待审核",
-                f"第 {len(rw_hist)} 轮修订已落库",
-            )
-            _update_job(job.job_id, status="completed", progress=100, stage="返工完成")
-        except Exception as exc:
-            is_pending = isinstance(exc, VideoTaskPendingError) or ("task_id=" in str(exc) and "同步云端视频" in str(exc))
-            _append_job_event(
-                job.job_id,
-                "rework",
-                "云端视频正在转存，已保留凭证待零费用取回" if is_pending else "返工失败（商品已恢复待审）",
-                str(exc),
-            )
-            _update_job(
-                job.job_id,
-                status="failed",
-                stage="待同步取回" if is_pending else "失败",
-                error=str(exc),
-            )
-
-    submit_worker(_worker)
-    return get_job(job.job_id) or job.to_public_dict()
+    return _launch_worker(
+        job,
+        _run,
+        fail_event_stage="rework",
+        fail_event_title="返工失败（商品已恢复待审）",
+        pending_event_title="云端视频正在转存，已保留凭证待零费用取回",
+        video_pending_aware=True,
+    )
 
 
 def submit_redraw_job(
@@ -440,38 +462,29 @@ def submit_redraw_job(
     reference_image_url: str = "",
 ) -> dict[str, Any]:
     """异步提交按自定义提示词或参考图生成/微调商品图片的后台任务。"""
-    ledger = EcomLedger()
-    ctx = ledger.get_product(product_id)
-    if not ctx:
-        raise KeyError("未找到该商品")
+    ctx = _require_product(product_id)
     img_count = max(1, min(int(count), 4))
     job = _create_job("redraw", title=ctx.raw_title[:50], product_id=product_id)
     ref_local = pipeline_mod.resolve_ref_local_path(reference_image_url)
 
-    def _worker() -> None:
-        try:
-            _update_job(job.job_id, status="running", progress=18, stage=f"生成图片 0/{img_count}")
-            fresh_ctx = EcomLedger().get_product(product_id)
-            if not fresh_ctx:
-                raise RuntimeError("未找到该商品")
-            pipeline_mod.run_redraw_step(
-                fresh_ctx,
-                feedback_prompt,
-                mode=mode,
-                count=img_count,
-                progress_cb=lambda d, t: _update_job(
-                    job.job_id,
-                    progress=min(92, 18 + int((d / max(t, 1)) * 74)),
-                    stage=f"生成图片 {d}/{t}",
-                ),
-                reference_image_path=ref_local,
-            )
-            _update_job(job.job_id, status="completed", progress=100, stage="已完成")
-        except Exception as exc:
-            _update_job(job.job_id, status="failed", stage="失败", error=str(exc))
+    def _run() -> None:
+        _update_job(job.job_id, status="running", progress=18, stage=f"生成图片 0/{img_count}")
+        fresh_ctx = _require_product(product_id, in_worker=True)
+        pipeline_mod.run_redraw_step(
+            fresh_ctx,
+            feedback_prompt,
+            mode=mode,
+            count=img_count,
+            progress_cb=lambda d, t: _update_job(
+                job.job_id,
+                progress=min(92, 18 + int((d / max(t, 1)) * 74)),
+                stage=f"生成图片 {d}/{t}",
+            ),
+            reference_image_path=ref_local,
+        )
+        _update_job(job.job_id, status="completed", progress=100, stage="已完成")
 
-    submit_worker(_worker)
-    return get_job(job.job_id) or job.to_public_dict()
+    return _launch_worker(job, _run)
 
 
 def submit_video_job(
@@ -484,40 +497,25 @@ def submit_video_job(
     use_first_frame: bool = True,
 ) -> dict[str, Any]:
     """异步提交短视频生成任务（默认锁定主图首帧图生视频 I2V 与参数覆盖）。"""
-    ledger = EcomLedger()
-    ctx = ledger.get_product(product_id)
-    if not ctx:
-        raise KeyError("未找到该商品")
+    ctx = _require_product(product_id)
     job = _create_job("video", title=ctx.raw_title[:50], product_id=product_id)
     ref_local = pipeline_mod.resolve_ref_local_path(reference_image_url)
     cleaned_aid = (source_image_asset_id or "").strip() or None
 
-    def _worker() -> None:
-        try:
-            _update_job(job.job_id, status="running", progress=5, stage="提交视频")
-            fresh_ctx = EcomLedger().get_product(product_id)
-            if not fresh_ctx:
-                raise RuntimeError("未找到该商品")
-            run_kwargs: dict[str, Any] = {
-                "force": True,
-                "progress_cb": lambda pct, stg: _update_job(job.job_id, progress=pct, stage=stg),
-                "custom_video_prompt": custom_prompt.strip() or None,
-                "video_size": video_size,
-                "video_ratio": video_ratio,
-                "source_image_asset_id": cleaned_aid,
-                "reference_image_path": ref_local,
-                "use_first_frame": bool(use_first_frame),
-            }
-            fresh_ctx = pipeline_mod.run_video_step(fresh_ctx, **run_kwargs)
-            _update_job(job.job_id, status="completed", progress=100, stage="已完成")
-        except Exception as exc:
-            is_pending = isinstance(exc, VideoTaskPendingError) or ("task_id=" in str(exc) and "同步云端视频" in str(exc))
-            _update_job(
-                job.job_id,
-                status="failed",
-                stage="待同步取回" if is_pending else "失败",
-                error=str(exc),
-            )
+    def _run() -> None:
+        _update_job(job.job_id, status="running", progress=5, stage="提交视频")
+        fresh_ctx = _require_product(product_id, in_worker=True)
+        pipeline_mod.run_video_step(
+            fresh_ctx,
+            force=True,
+            progress_cb=lambda pct, stg: _update_job(job.job_id, progress=pct, stage=stg),
+            custom_video_prompt=custom_prompt.strip() or None,
+            video_size=video_size,
+            video_ratio=video_ratio,
+            source_image_asset_id=cleaned_aid,
+            reference_image_path=ref_local,
+            use_first_frame=bool(use_first_frame),
+        )
+        _update_job(job.job_id, status="completed", progress=100, stage="已完成")
 
-    submit_worker(_worker)
-    return get_job(job.job_id) or job.to_public_dict()
+    return _launch_worker(job, _run, video_pending_aware=True)

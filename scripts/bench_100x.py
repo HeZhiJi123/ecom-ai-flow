@@ -40,11 +40,10 @@ def main() -> int:
 
     from fastapi.testclient import TestClient
     from ecom_core.cost_tracker import EcomLedger
-    from ecom_core.dag_engine import run_native_dag
+    from ecom_core.dag_engine import load_active_flow, run_native_dag
     from ecom_core.db import close_db_connections, db_transaction, ensure_schema
     from ecom_core.erp_service import ErpService
     from ecom_core.models import StoreOrder
-    from ecom_core.workflow_runner import load_active_flow
     from ops_dashboard.app import app
 
     try:

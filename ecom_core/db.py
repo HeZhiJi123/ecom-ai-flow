@@ -100,7 +100,6 @@ _INDEX_SQLS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_po_status_product ON erp_purchase_orders(status, product_id)",
     "CREATE INDEX IF NOT EXISTS idx_inv_owner ON erp_inventory(owner_id)",
     "CREATE INDEX IF NOT EXISTS idx_inv_prod_owner ON erp_inventory(product_id, owner_id)",
-    "CREATE INDEX IF NOT EXISTS idx_cost_events_product ON ai_cost_events(product_id, stage)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_status_updated ON async_jobs(status, updated_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_campaigns_status_roas ON ad_campaigns(status, roas DESC)",
     "CREATE INDEX IF NOT EXISTS idx_campaigns_product ON ad_campaigns(product_id, channel)",
@@ -448,14 +447,6 @@ def _backup_v1_if_needed(resolved: Path, conn: sqlite3.Connection) -> None:
 def _create_base_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS schema_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
         CREATE TABLE IF NOT EXISTS products (
             product_id TEXT PRIMARY KEY,
             run_id TEXT NOT NULL,
@@ -476,24 +467,6 @@ def _create_base_tables(conn: sqlite3.Connection) -> None:
             product_id TEXT PRIMARY KEY,
             context_json TEXT NOT NULL,
             updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ai_cost_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            product_id TEXT NOT NULL,
-            run_id TEXT NOT NULL DEFAULT '',
-            stage TEXT NOT NULL,
-            provider TEXT NOT NULL DEFAULT '',
-            model TEXT NOT NULL DEFAULT '',
-            input_tokens INTEGER DEFAULT 0,
-            output_tokens INTEGER DEFAULT 0,
-            cost_usd REAL DEFAULT 0.0,
-            duration_ms INTEGER DEFAULT 0,
-            is_mock INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL
         )
         """
     )
@@ -927,25 +900,9 @@ def _migrate_v1_data(conn: sqlite3.Connection) -> None:
                 (pid, raw_json, str(row["updated_at"])),
             )
 
-    # 2. 迁移废弃的 cost_logs 僵尸表到 ai_cost_events 后清理旧表
-    has_old_cost_logs = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cost_logs'"
-    ).fetchone()
-    if has_old_cost_logs:
-        conn.execute(
-            """
-            INSERT INTO ai_cost_events (
-                product_id, run_id, stage, provider, model,
-                input_tokens, output_tokens, cost_usd, duration_ms, is_mock, created_at
-            )
-            SELECT product_id, COALESCE(run_id, ''), COALESCE(stage, ''), COALESCE(provider, ''),
-                   COALESCE(model, ''), COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
-                   COALESCE(cost_usd, 0.0), COALESCE(duration_ms, 0), COALESCE(is_mock, 0),
-                   COALESCE(created_at, '')
-            FROM cost_logs
-            """
-        )
-        conn.execute("DROP TABLE IF EXISTS cost_logs")
+    # 2. 清理历史遗留的只写不读旧表
+    for legacy_tbl in ("cost_logs", "ai_cost_events", "schema_meta"):
+        conn.execute(f"DROP TABLE IF EXISTS {legacy_tbl}")
 
     # 3. 同步订单履约状态初始值
     conn.execute(
@@ -1017,9 +974,6 @@ def ensure_schema(db_path: str | Path | None = None, force: bool = False) -> Pat
             _migrate_v1_data(tx)
             for idx_sql in _INDEX_SQLS:
                 tx.execute(idx_sql)
-            tx.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2.0')"
-            )
         _INITIALIZED_KEYS.add(key)
     return resolved
 

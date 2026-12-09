@@ -4,6 +4,7 @@ import base64
 import os
 from pathlib import Path
 import re
+import time
 from fastapi.testclient import TestClient
 
 from ecom_core.config import Settings
@@ -66,13 +67,23 @@ def test_erp_closed_loop() -> None:
         assert r_sug.status_code == 200
         assert r_sug.json()["image_prompt"] and r_sug.json()["video_prompt"]
 
-        r_run = client.post(
-            "/api/products/run",
+        r_job = client.post(
+            "/api/jobs/pipeline",
             json={"source_input": "ERP Test Espresso Tamper", "estimated_cost_usd": 10.0, "image_count": 1},
         )
+        assert r_job.status_code == 200, r_job.text
+        jid = r_job.json()["job_id"]
+        st: dict = {}
+        for _ in range(80):
+            st = client.get(f"/api/jobs/{jid}").json()
+            if st.get("status") in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+        assert st.get("status") == "completed" and st.get("product_id"), st
+        pid = st["product_id"]
+        r_run = client.get(f"/api/products/{pid}")
         assert r_run.status_code == 200, r_run.text
         assert r_run.json()["sourcing"]["video_prompt"], "Sourcing must populate video_prompt"
-        pid = r_run.json()["product_id"]
 
         client.post(
             f"/api/products/{pid}/review",

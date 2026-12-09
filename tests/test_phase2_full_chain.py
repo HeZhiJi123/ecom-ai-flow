@@ -18,8 +18,8 @@ from ecom_core.cost_tracker import EcomLedger
 from ecom_core.crm_service import get_crm_overview
 from ecom_core.data_sources import (
     fetch_hybrid_sourcing_candidates,
+    find_cached_category_image,
     render_kenburns_promo_video,
-    render_studio_product_image,
 )
 from ecom_core.db import close_db_connections, get_conn, reset_schema_cache
 from ecom_core.erp_service import ErpService
@@ -108,18 +108,18 @@ def test_hybrid_data_sources_cache_and_fallback() -> None:
 
 
 def test_zero_cost_studio_image_and_mp4_video() -> None:
-    """2. 验证零费用高清影棚主图 PNG 与 Ken Burns H.264 MP4 视频合成质量。"""
+    """2. 验证真实主图缓存查找与 Ken Burns H.264 MP4 视频合成质量。"""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp = Path(tmpdir)
-        png_path = tmp / "studio.png"
-        render_studio_product_image(png_path, title="极简磁吸台灯", category="智能家居", price_usd=49.99, variant_idx=0)
-        assert png_path.is_file() and png_path.stat().st_size > 10_000
-        with Image.open(png_path) as im:
-            assert im.size == (800, 800)
+        src_img = find_cached_category_image("智能家居", seed_index=0)
+        if src_img is None:
+            src_img = tmp / "fallback_plain.png"
+            Image.new("RGB", (640, 640), (240, 242, 246)).save(src_img, format="PNG")
+        assert src_img.is_file() and src_img.stat().st_size > 1_000
 
         if shutil.which("ffmpeg"):
             mp4_path = tmp / "promo.mp4"
-            ok = render_kenburns_promo_video(png_path, mp4_path, title="极简磁吸台灯", ratio="16:9", duration_sec=1.2, fps=10)
+            ok = render_kenburns_promo_video(src_img, mp4_path, title="极简磁吸台灯", ratio="16:9", duration_sec=1.2, fps=10)
             assert ok is True
             raw = mp4_path.read_bytes()
             assert len(raw) > 5_000 and b"ftyp" in raw[:32]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tempfile
+import time
 
 from fastapi.testclient import TestClient
 
@@ -39,12 +40,20 @@ def test_supply_chain_sourcing_sample_gate_and_erp_linkage() -> None:
         try:
             with TestClient(app) as client:
                 # 1. 选品 -> 自动匹配 3 家产业带候选厂并生成 1688 比价外链
-                r_run = client.post(
-                    "/api/products/run",
+                r_job = client.post(
+                    "/api/jobs/pipeline",
                     json={"source_input": "黑胡桃木桌面磁吸无线充底座", "estimated_cost_usd": 9.0, "image_count": 1},
                 )
-                assert r_run.status_code == 200, r_run.text
-                pid = r_run.json()["product_id"]
+                assert r_job.status_code == 200, r_job.text
+                jid = r_job.json()["job_id"]
+                st: dict = {}
+                for _ in range(80):
+                    st = client.get(f"/api/jobs/{jid}").json()
+                    if st.get("status") in {"completed", "failed"}:
+                        break
+                    time.sleep(0.05)
+                assert st.get("status") == "completed" and st.get("product_id"), st
+                pid = st["product_id"]
 
                 r_sup = client.get(f"/api/products/{pid}/suppliers")
                 assert r_sup.status_code == 200, r_sup.text

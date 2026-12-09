@@ -1,6 +1,7 @@
 """MVP 全链路 Mock 端到端验证测试（选品 -> 生图/文案 -> 重抽 -> 草稿 -> 上架 -> 指标汇总）。"""
 
 import os
+import time
 from fastapi.testclient import TestClient
 
 from custom_components.ecommerce.creative_node import EcomCreativeComponent
@@ -8,6 +9,17 @@ from custom_components.ecommerce.shopify_publish_node import EcomShopifyPublishC
 from custom_components.ecommerce.sourcing_node import EcomSourcingComponent
 from custom_components.ecommerce.video_node import EcomVideoComponent
 from ops_dashboard.app import app
+
+
+def _wait_job_done(client: TestClient, job_id: str) -> dict:
+    st: dict = {}
+    for _ in range(80):
+        st = client.get(f"/api/jobs/{job_id}").json()
+        if st.get("status") in {"completed", "failed"}:
+            break
+        time.sleep(0.05)
+    assert st.get("status") == "completed", st
+    return st
 
 
 def test_full_mvp_pipeline() -> None:
@@ -24,24 +36,27 @@ def test_full_mvp_pipeline() -> None:
         assert EcomVideoComponent is not None
         assert EcomShopifyPublishComponent is not None
 
-        # 2. 发起新品全链路任务
+        # 2. 经唯一权威异步入口发起新品全链路任务
         r1 = client.post(
-            "/api/products/run",
+            "/api/jobs/pipeline",
             json={"source_input": "Minimalist Ceramic Pour-Over Coffee Set", "estimated_cost_usd": 9.0},
         )
         assert r1.status_code == 200, r1.text
-        data1 = r1.json()
-        pid = data1["product_id"]
+        st1 = _wait_job_done(client, r1.json()["job_id"])
+        pid = st1["product_id"]
+        data1 = client.get(f"/api/products/{pid}").json()
         assert data1["status"] == "pending_review"
         assert len(data1["generated_assets"]) == 2
 
-        # 3. 运营单点重抽图片
+        # 3. 经异步队列单点重抽图片
         r2 = client.post(
-            f"/api/products/{pid}/redraw",
+            f"/api/jobs/products/{pid}/redraw",
             json={"feedback_prompt": "Scandinavian kitchen countertop"},
         )
         assert r2.status_code == 200, r2.text
-        assert len(r2.json()["generated_assets"]) == 3
+        _wait_job_done(client, r2.json()["job_id"])
+        data2 = client.get(f"/api/products/{pid}").json()
+        assert len(data2["generated_assets"]) == 3
 
         # 4a. 运营点击「存草稿」：应停留在 draft 状态且不返回公开前台链接
         r3_draft = client.post(f"/api/products/{pid}/publish", json={"publish_immediately": False})

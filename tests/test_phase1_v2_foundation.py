@@ -14,13 +14,12 @@ import uuid
 from fastapi.testclient import TestClient
 
 from ecom_core.cost_tracker import EcomLedger
-from ecom_core.dag_engine import run_native_dag_batch_async
+from ecom_core.dag_engine import load_active_flow, run_native_dag_batch_async
 from ecom_core.db import close_db_connections, ensure_schema, get_conn, reset_schema_cache
 from ecom_core.erp_service import ErpService
 from ecom_core.job_queue import _JOBS, create_job, get_job, list_jobs, recover_interrupted_jobs, update_job
 from ecom_core.memory_service import StoreMemoryService
 from ecom_core.models import GeneratedAsset, ListingCopy, PricingConfig, ProductContext, SourcingReport, StoreOrder
-from ecom_core.workflow_runner import load_active_flow
 from ops_dashboard.app import app
 
 
@@ -166,13 +165,15 @@ def test_v1_lossless_migration_and_backup() -> None:
 
         ensure_schema(db_path)
 
-        # 验证备份文件、僵尸表销毁与迁入、冷热分离以及索引完整性
+        # 验证备份文件、只写不读僵尸表销毁、冷热分离以及索引完整性
         assert Path(f"{db_path}.v1.bak").is_file()
         c_v2 = get_conn(db_path)
-        has_cost_logs = c_v2.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cost_logs'").fetchone()
-        assert has_cost_logs is None
-        ai_cnt = c_v2.execute("SELECT COUNT(*) FROM ai_cost_events").fetchone()[0]
-        assert ai_cnt == 1
+        for dead_tbl in ("cost_logs", "ai_cost_events", "schema_meta"):
+            row_dead = c_v2.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (dead_tbl,),
+            ).fetchone()
+            assert row_dead is None, f"僵尸表 {dead_tbl} 不应继续存在"
 
         idx_cnt = c_v2.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'").fetchone()[0]
         assert idx_cnt >= 15

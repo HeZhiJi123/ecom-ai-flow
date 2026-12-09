@@ -174,19 +174,19 @@ def _create_mock_product_image(
     save_path: Path,
     title: str,
     variant_idx: int,
-    price_usd: float = 49.9,
     category: str = "智能家居",
 ) -> None:
-    """生成零费用高保真商拍影棚样图，便于零成本全链路联调与多视角对比。"""
-    from ecom_core.data_sources import render_studio_product_image
+    """优先复制本地真实公开商品实拍图，无本地缓存时退化为极简纯色占位（零程序假实物画）。"""
+    from ecom_core.data_sources import find_cached_category_image
 
-    render_studio_product_image(
-        save_path=save_path,
-        title=title,
-        category=category,
-        price_usd=price_usd,
-        variant_idx=variant_idx,
-    )
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    seed = sum(ord(ch) * (idx + 1) for idx, ch in enumerate(f"{category}:{title}")) + int(variant_idx)
+    cached_real = find_cached_category_image(category, seed_index=seed)
+    if cached_real is not None:
+        with Image.open(cached_real) as im:
+            im.convert("RGB").save(save_path, format="PNG")
+        return
+    Image.new("RGB", (640, 640), (242, 244, 247)).save(save_path, format="PNG")
 
 
 def _build_responses_img2img_payload(
@@ -277,7 +277,7 @@ def generate_product_images(
                 file_path,
                 ctx.raw_title or ctx.product_id,
                 i,
-                price_usd=ctx.effective_selling_price_usd,
+                category=ctx.category or "智能家居",
             )
             item_ms = max(1, int((time.perf_counter() - item_start) * 1000))
             assets.append(

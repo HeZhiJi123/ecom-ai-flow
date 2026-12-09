@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from fastapi.testclient import TestClient
 
 from ecom_core.commerce_rules import calculate_profit_metrics, scan_compliance_hits
@@ -54,17 +55,27 @@ def test_self_hosted_commerce_e2e() -> None:
         before_rev = float(before_metrics.get("total_revenue_usd") or 0.0)
 
         # 1. 创建含违规词的商品 -> 应命中红灯
-        r_run = client.post(
-            "/api/products/run",
+        r_job = client.post(
+            "/api/jobs/pipeline",
             json={
                 "source_input": "Nike-style Mini Massager FDA approved cure",
                 "estimated_cost_usd": 12.0,
                 "image_count": 2,
             },
         )
+        assert r_job.status_code == 200, r_job.text
+        jid = r_job.json()["job_id"]
+        st: dict = {}
+        for _ in range(80):
+            st = client.get(f"/api/jobs/{jid}").json()
+            if st.get("status") in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+        assert st.get("status") == "completed" and st.get("product_id"), st
+        pid = st["product_id"]
+        r_run = client.get(f"/api/products/{pid}")
         assert r_run.status_code == 200, r_run.text
         prod = r_run.json()
-        pid = prod["product_id"]
         assert prod["sourcing"]["compliance_status"] == "red", prod["sourcing"]
         assert len(prod["sourcing"]["compliance_hits"]) >= 2
 

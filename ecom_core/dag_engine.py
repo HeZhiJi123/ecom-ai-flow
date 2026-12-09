@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -572,3 +573,97 @@ async def run_native_dag_batch_async(
             )
 
     return await asyncio.gather(*(_one(tw) for tw in tweaks_list))
+
+
+def load_active_flow(prefer_live_db: bool = True) -> dict[str, Any]:
+    """加载当前生效的画布 DAG：测试覆盖文件 > 本地预置 JSON（带 mtime/size 缓存编译）。"""
+    _ = prefer_live_db
+    override = (os.environ.get("ECOM_TEST_FLOW_PATH") or "").strip()
+    if override and Path(override).is_file():
+        return load_flow_file_cached(Path(override), "test_flow_override", "测试隔离画布")
+
+    if not _DEFAULT_FLOW_FILE.exists():
+        from scripts.build_default_flow import build_default_flow
+
+        build_default_flow()
+
+    return load_flow_file_cached(_DEFAULT_FLOW_FILE, "project_flow_json", "原生异步工作流")
+
+
+def inspect_active_flow(prefer_live_db: bool = True) -> dict[str, Any]:
+    """返回当前生效画布拓扑与节点列表，供前端轨道实时渲染与系统观测使用。"""
+    bundle = load_active_flow(prefer_live_db=prefer_live_db)
+    data = bundle.get("data") or {}
+    compiled = bundle.get("compiled_nodes") or compile_flow_bundle(bundle)
+    ordered_nodes = [
+        {
+            "id": n["id"],
+            "prefix": n["prefix"],
+            "component_type": n["component_type"],
+            "display_name": n["display_name"],
+            "description": n["description"],
+        }
+        for n in compiled
+    ]
+    return {
+        "flow_id": bundle["id"],
+        "flow_name": bundle["name"],
+        "endpoint_name": bundle["endpoint_name"],
+        "source": bundle["source"],
+        "source_label": bundle["source_label"],
+        "updated_at": bundle["updated_at"],
+        "node_count": len(ordered_nodes),
+        "edge_count": len(data.get("edges") or []),
+        "nodes": ordered_nodes,
+    }
+
+
+def export_flow_json() -> dict[str, Any]:
+    """只读导出标准 Langflow JSON 兼容结构（便于外部画布备份与查看）。"""
+    bundle = load_active_flow(prefer_live_db=False)
+    return {
+        "id": bundle["id"],
+        "name": bundle["name"],
+        "endpoint_name": bundle["endpoint_name"],
+        "description": bundle["description"],
+        "data": bundle["data"],
+    }
+
+
+def run_workflow_dag(
+    tweaks_by_component: dict[str, dict[str, Any]],
+    *,
+    flow_bundle: dict[str, Any] | None = None,
+    on_vertex_done: Callable[[dict[str, Any]], None] | None = None,
+    job_id: str = "",
+) -> dict[str, Any]:
+    """以原生毫秒级 DAG 引擎执行当前生效拓扑并按顶点实时回传进度。"""
+    bundle = flow_bundle or load_active_flow()
+    return run_native_dag(
+        tweaks_by_component,
+        flow_bundle=bundle,
+        on_vertex_done=on_vertex_done,
+        job_id=job_id,
+    )
+
+
+def run_rework_via_workflow(
+    product_ctx: ProductContext,
+    *,
+    feedback_text: str = "",
+    reference_image_url: str = "",
+    targets: list[Literal["copy", "image", "video"]] | None = None,
+    on_vertex_done: Callable[[dict[str, Any]], None] | None = None,
+    job_id: str = "",
+) -> dict[str, Any]:
+    """经由原生 DAG 引擎中的 EcomReviewRework 节点执行审核打回返工。"""
+    bundle = load_active_flow()
+    return run_native_rework(
+        product_ctx,
+        flow_bundle=bundle,
+        feedback_text=feedback_text,
+        reference_image_url=reference_image_url,
+        targets=targets,
+        on_vertex_done=on_vertex_done,
+        job_id=job_id,
+    )

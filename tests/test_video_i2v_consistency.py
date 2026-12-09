@@ -13,7 +13,7 @@ from ecom_core.config import set_offline_demo_mode
 import ecom_core.model_gateway as gw_mod
 from ecom_core.models import CostItem, GeneratedAsset, ProductContext, SourcingReport
 import ecom_core.pipeline as pipeline_mod
-from ecom_core.workflow_runner import run_workflow_dag
+from ecom_core.dag_engine import run_workflow_dag
 
 
 def _make_png(path: Path, color: tuple[int, int, int] = (210, 195, 175)) -> Path:
